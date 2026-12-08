@@ -208,6 +208,75 @@ func TestPasswordLoginRequestUsesFreshActionAndPlainStateValues(t *testing.T) {
 	assert.Equal(t, "server-action-cookie", wire.RequestedArguments.Payload["bscookie"])
 }
 
+func TestCompletionDiagnosticDoesNotExposeTarget(t *testing.T) {
+	client := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/login" {
+			return loginBootstrapResponse(t, req), nil
+		}
+		return loginHTTPResponse(req, 200, loginResponseFixture(t, "https://attacker.invalid/private?secret=sentinel"), nil), nil
+	})})
+	_, err := client.Login(context.Background(), "user@example.invalid", "password")
+	var le *PasswordLoginError
+	require.ErrorAs(t, err, &le)
+	require.NotNil(t, le.Diagnostic)
+	assert.Equal(t, "authenticate", le.Diagnostic.RequestStage)
+	assert.Contains(t, le.Diagnostic.ActionTargets, "external")
+	encoded, err := json.Marshal(le.Diagnostic)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "sentinel")
+	assert.NotContains(t, string(encoded), "attacker")
+}
+
+func TestSafeLoginActionStructureOmitsValuesAndUnknownKeys(t *testing.T) {
+	body := []byte(`0:{"response":{"completionAction":{"actions":[{"$type":"secret-type","value":{"destination":{"url":"https://example.com/private?secret=value"},"challengeId":"$abc","secret-key":"private"}}]}}}`)
+	encoded, err := json.Marshal(safeLoginActionStructure(body))
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), "destination.url=string")
+	assert.Contains(t, string(encoded), "challengeId=reference")
+	assert.NotContains(t, string(encoded), "private")
+	assert.NotContains(t, string(encoded), "secret")
+}
+
+func TestChallengeScreenURLKindDoesNotExposeURL(t *testing.T) {
+	client := NewPasswordLoginClient(nil)
+	for _, tc := range []struct{ url, want string }{
+		{"/flagship-web/challenge?secret=hidden", "flagship_web"},
+		{"/checkpoint/challenge/secret?token=private", "checkpoint"},
+		{"https://attacker.invalid/private", "external_or_custom_scheme"},
+	} {
+		body := `0:{"response":{"completionAction":{"actions":[{"$type":"proto.sdui.actions.core.Navigate","value":{"content":{"screen":{"url":` + string(mustJSON(t, tc.url)) + `}}}}]}}}`
+		assert.Equal(t, tc.want, client.challengeScreenURLKind([]byte(body)))
+	}
+}
+
+func TestUnknownSDUIChallengeIsNotReportedAsSuccess(t *testing.T) {
+	client := NewPasswordLoginClient(nil)
+	body := []byte(`0:{"response":{"completionAction":{"actions":[{"$type":"proto.sdui.actions.core.Navigate","value":{"content":{"screen":{"url":"","requestedArguments":{"payload":{"flowData":{"challengeId":"private-challenge"}}}}}}}]}}}`)
+	assert.True(t, hasChallengeScreen(body))
+	assert.Equal(t, "empty", client.challengeScreenURLKind(body))
+	assert.Nil(t, client.challengeNavigation(body))
+	assert.NotContains(t, strings.Join(safeLoginActionStructure(body), " "), "private-challenge")
+}
+
+func TestChallengeNavigationRecognizesOtherShapesAndFlightReferences(t *testing.T) {
+	client := NewPasswordLoginClient(nil)
+	for _, tc := range []struct{ body, want string }{
+		{`0:{"response":{"completionAction":{"actions":[{"$type":"proto.sdui.actions.core.Navigate","navigationDetails":{"uri":"/checkpoint/challenge/token?private=x"}}]}}}`, "/checkpoint/challenge/token?private=x"},
+		{"0:{\"response\":{\"completionAction\":{\"actions\":[{\"$type\":\"proto.sdui.actions.core.Navigate\",\"destination\":\"$1\"}]}}}\n1:{\"uri\":\"/checkpoint/challenge/token\"}\n", "/checkpoint/challenge/token"},
+		{`0:{"response":{"completionAction":{"actions":[{"$type":"proto.sdui.actions.core.Navigate","uri":"https://attacker.invalid/checkpoint/challenge/token"}]}}}`, ""},
+		{`0:{"response":{"completionAction":{"actions":[{"$type":"proto.sdui.actions.core.Navigate","uri":"/checkpoint/challenge/one","url":"/checkpoint/challenge/two"}]}}}`, ""},
+		{`0:{"response":{"completionAction":{"actions":[{"$type":"other","uri":"/checkpoint/challenge/token"}]}}}`, ""},
+	} {
+		got := client.challengeNavigation([]byte(tc.body))
+		if tc.want == "" {
+			require.Nil(t, got)
+		} else {
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.RequestURI())
+		}
+	}
+}
+
 func TestPasswordLoginSuccessAndSafeLogs(t *testing.T) {
 	var logs bytes.Buffer
 	log := zerolog.New(&logs).Level(zerolog.DebugLevel)
@@ -481,6 +550,26 @@ func TestEmailCheckpointSubmissionAndRetry(t *testing.T) {
 			assert.NotContains(t, logs.String(), "opaque&value")
 		})
 	}
+}
+
+func TestEmailCheckpointUnknownRedirectReportsSafeDiagnostics(t *testing.T) {
+	client := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			return loginHTTPResponse(req, 303, "", http.Header{"Location": {"/checkpoint/challenge/private?secret=hidden"}}), nil
+		}
+		return loginHTTPResponse(req, 200, "<html>unrecognized checkpoint</html>", nil), nil
+	})})
+	checkpoint := &PasswordCheckpoint{client: client, path: "/checkpoint/challenge/original", form: parsePasswordCheckpoint([]byte(emailCheckpointFixture("csrf")))}
+	_, err := checkpoint.SubmitCode(context.Background(), "012345")
+	var loginErr *PasswordLoginError
+	require.ErrorAs(t, err, &loginErr)
+	require.NotNil(t, loginErr.Diagnostic)
+	assert.Equal(t, "checkpoint", loginErr.Diagnostic.PageKind)
+	assert.False(t, loginErr.Diagnostic.RecognizedForm)
+	encoded, err := json.Marshal(loginErr.Diagnostic)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "private")
+	assert.NotContains(t, string(encoded), "012345")
 }
 
 func TestEmailCheckpointNeverReplaysCodeOrFollowsExternalRedirect(t *testing.T) {

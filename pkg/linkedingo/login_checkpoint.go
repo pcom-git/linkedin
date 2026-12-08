@@ -337,7 +337,34 @@ func (c *PasswordCheckpoint) submitForm(ctx context.Context, fields url.Values) 
 		}
 		return c.client.postAuthentication(ctx, passwordAuthenticationRequest, body, c.headers, "checkpoint_complete", c.path)
 	}
-	return nil, &PasswordLoginError{Kind: PasswordLoginChallenge, Stage: stage, Status: resp.StatusCode}
+	return nil, &PasswordLoginError{Kind: PasswordLoginChallenge, Stage: stage, Status: resp.StatusCode, Diagnostic: c.diagnostic()}
+}
+
+func (c *PasswordCheckpoint) diagnostic() *PasswordLoginDiagnostic {
+	pageKind := "other"
+	u, err := url.Parse(c.path)
+	if err == nil {
+		switch {
+		case u.Path == "/feed" || u.Path == "/feed/":
+			pageKind = "feed"
+		case u.Path == "/login" || u.Path == "/login/":
+			pageKind = "login"
+		case u.Path == "/flagship-web/login" || u.Path == "/flagship-web/login/":
+			pageKind = "flagship_login"
+		case u.Path == "/authwall":
+			pageKind = "authwall"
+		case strings.HasPrefix(u.Path, "/checkpoint/"):
+			pageKind = "checkpoint"
+		case strings.HasPrefix(u.Path, "/uas/"):
+			pageKind = "uas"
+		}
+	}
+	hasHydration := bytes.Contains(c.page, []byte("__como_rehydration__"))
+	hydrationParsed := false
+	if hasHydration {
+		hydrationParsed = visitLoginHydration(c.page, func(string, any) {}) == nil
+	}
+	return &PasswordLoginDiagnostic{PageKind: pageKind, HasSessionCookie: c.client.jar.GetCookie("li_at") != "", HasCSRFCookie: c.client.jar.GetCookie(LinkedInCookieJSESSIONID) != "", RecognizedForm: c.form != nil, HasCompletion: parseCheckpointCompletion(c.page) != nil, HasHydration: hasHydration, HydrationParsed: hydrationParsed}
 }
 
 func (c *PasswordCheckpoint) challengeResult(previous PasswordCheckpointKind, stage string, status int) error {
@@ -354,6 +381,9 @@ func (c *PasswordLoginClient) checkpointError(ctx context.Context, location *url
 			return ctx.Err()
 		}
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("LinkedIn checkpoint page could not be loaded")
+	}
+	if checkpoint.Kind() == "" {
+		return &PasswordLoginError{Kind: PasswordLoginChallenge, Stage: stage, Status: status, checkpoint: checkpoint, Diagnostic: checkpoint.diagnostic()}
 	}
 	return &PasswordLoginError{Kind: PasswordLoginChallenge, Stage: stage, Status: status, checkpoint: checkpoint}
 }

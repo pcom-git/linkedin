@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -397,6 +398,198 @@ func findChallengeRoute(data []byte) map[string]any {
 		}
 	}
 	return nil
+}
+
+// challengeNavigation finds an unambiguous same-origin checkpoint URL inside a
+// Navigate action, including values referenced by Flight rows. No other action
+// or destination is followed.
+func (c *PasswordLoginClient) challengeNavigation(body []byte) *url.URL {
+	rows := make(map[string]any)
+	visitFlightRows(body, func(id string, value any) { rows[id] = value })
+	actions, _ := object(object(object(rows["0"])["response"])["completionAction"])["actions"].([]any)
+	candidates := make(map[string]*url.URL)
+	var walk func(any, int, map[string]bool)
+	walk = func(value any, depth int, seen map[string]bool) {
+		if depth > 24 {
+			return
+		}
+		switch v := value.(type) {
+		case map[string]any:
+			for _, child := range v {
+				walk(child, depth+1, seen)
+			}
+		case []any:
+			for _, child := range v {
+				walk(child, depth+1, seen)
+			}
+		case string:
+			if strings.HasPrefix(v, "$") {
+				id := strings.TrimPrefix(strings.TrimPrefix(v, "$"), "L")
+				if !seen[id] && rows[id] != nil {
+					seen[id] = true
+					walk(rows[id], depth+1, seen)
+				}
+				return
+			}
+			parsed, err := url.Parse(v)
+			if err != nil || parsed.User != nil || parsed.Host != "" && !parsed.IsAbs() || parsed.IsAbs() && !c.sameOrigin(parsed) {
+				return
+			}
+			if strings.HasPrefix(parsed.Path, "/checkpoint/") {
+				candidates[parsed.RequestURI()] = parsed
+			}
+		}
+	}
+	for _, action := range actions {
+		if object(action)["$type"] == "proto.sdui.actions.core.Navigate" {
+			walk(action, 0, make(map[string]bool))
+		}
+	}
+	if len(candidates) != 1 {
+		return nil
+	}
+	for _, candidate := range candidates {
+		return candidate
+	}
+	return nil
+}
+
+// challengeScreenURLKind reports only a fixed category, never the URL or query.
+func (c *PasswordLoginClient) challengeScreenURLKind(body []byte) string {
+	result := "absent"
+	visitFlightRows(body, func(id string, value any) {
+		if id != "0" {
+			return
+		}
+		actions, _ := object(object(object(value)["response"])["completionAction"])["actions"].([]any)
+		for _, item := range actions {
+			action := object(item)
+			if action["$type"] != "proto.sdui.actions.core.Navigate" {
+				continue
+			}
+			screen := object(object(object(action["value"])["content"])["screen"])
+			raw, ok := screen["url"].(string)
+			if !ok {
+				continue
+			}
+			if raw == "" {
+				result = "empty"
+				return
+			}
+			if strings.HasPrefix(raw, "$") {
+				result = "reference"
+				return
+			}
+			u, err := url.Parse(raw)
+			if err != nil || u.User != nil {
+				result = "invalid"
+				return
+			}
+			if u.IsAbs() && !c.sameOrigin(u) {
+				result = "external_or_custom_scheme"
+				return
+			}
+			if u.Host != "" && !u.IsAbs() {
+				result = "network_relative"
+				return
+			}
+			switch {
+			case strings.HasPrefix(u.Path, "/checkpoint/"):
+				result = "checkpoint"
+			case strings.HasPrefix(u.Path, "/flagship-web/"):
+				result = "flagship_web"
+			case u.Path == "/login" || u.Path == "/login/":
+				result = "login"
+			case strings.HasPrefix(u.Path, "/uas/"):
+				result = "uas"
+			case strings.HasPrefix(u.Path, "/"):
+				result = "other_absolute_path"
+			default:
+				result = "relative_path"
+			}
+			return
+		}
+	})
+	return result
+}
+
+// An SDUI challenge screen has no usable URL; it requires a separate screen
+// protocol, and must not be mistaken for a completed or actionable checkpoint.
+func hasChallengeScreen(body []byte) bool {
+	found := false
+	visitFlightRows(body, func(id string, value any) {
+		if id != "0" {
+			return
+		}
+		actions, _ := object(object(object(value)["response"])["completionAction"])["actions"].([]any)
+		for _, item := range actions {
+			action := object(item)
+			if action["$type"] != "proto.sdui.actions.core.Navigate" {
+				continue
+			}
+			screen := object(object(object(action["value"])["content"])["screen"])
+			flow := object(object(object(screen["requestedArguments"])["payload"])["flowData"])
+			if isInlineText(flow["challengeId"]) {
+				found = true
+				return
+			}
+		}
+	})
+	return found
+}
+
+// safeLoginActionStructure describes protocol keys and value types only. No
+// response values, URLs, unknown keys or Flight row identifiers are emitted.
+func safeLoginActionStructure(body []byte) []string {
+	allowed := map[string]bool{"$type": true, "$value": true, "$case": true, "value": true, "content": true, "url": true, "urlValue": true, "destination": true, "target": true, "navigation": true, "navigate": true, "navigateValue": true, "navigationContext": true, "action": true, "actions": true, "navigationAction": true, "payload": true, "requestedArguments": true, "flowData": true, "challengeId": true, "requestId": true, "uri": true, "path": true, "newComponent": true, "route": true, "redirectUrl": true, "redirect": true, "navigateTo": true, "navigateAction": true, "openUrl": true, "targetUrl": true, "webUrl": true, "link": true, "href": true, "deeplink": true, "deepLink": true, "navigationTarget": true, "navigateToUrl": true, "destinationUrl": true, "screen": true, "params": true, "parameters": true, "data": true, "details": true}
+	var rows []string
+	visitFlightRows(body, func(id string, value any) {
+		if id != "0" {
+			return
+		}
+		actions, _ := object(object(object(value)["response"])["completionAction"])["actions"].([]any)
+		var walk func(any, string, int)
+		walk = func(v any, path string, depth int) {
+			if depth > 7 || len(rows) >= 100 {
+				return
+			}
+			switch v := v.(type) {
+			case map[string]any:
+				keys := make([]string, 0, len(v))
+				for k := range v {
+					if allowed[k] {
+						keys = append(keys, k)
+					}
+				}
+				slices.Sort(keys)
+				for _, k := range keys {
+					walk(v[k], path+"."+k, depth+1)
+				}
+			case []any:
+				rows = append(rows, path+"=array")
+				for _, item := range v {
+					walk(item, path+"[]", depth+1)
+				}
+			case string:
+				kind := "string"
+				if strings.HasPrefix(v, "$") {
+					kind = "reference"
+				}
+				rows = append(rows, path+"="+kind)
+			case nil:
+				rows = append(rows, path+"=null")
+			default:
+				rows = append(rows, path+"=scalar")
+			}
+		}
+		for i, action := range actions {
+			if i >= 8 {
+				break
+			}
+			walk(action, fmt.Sprintf("action%d", i), 0)
+		}
+	})
+	return rows
 }
 
 type loginEncryption struct {

@@ -76,10 +76,24 @@ type ClientConnection struct {
 }
 
 type DecoratedEvent struct {
+	RawJSON      json.RawMessage       `json:"-"`
 	Topic        URN                   `json:"topic,omitempty"`
 	LeftServerAt jsontime.UnixMilli    `json:"leftServerAt,omitempty"`
 	ID           string                `json:"id,omitempty"`
 	Payload      DecoratedEventPayload `json:"payload,omitempty"`
+}
+
+// UnmarshalJSON keeps the original event for diagnosing unknown upstream fields.
+// RawJSON is excluded when the event is marshaled for consumers.
+func (e *DecoratedEvent) UnmarshalJSON(data []byte) error {
+	type plain DecoratedEvent
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*e = DecoratedEvent(v)
+	e.RawJSON = append(json.RawMessage(nil), data...)
+	return nil
 }
 
 type DecoratedEventPayload struct {

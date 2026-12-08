@@ -38,21 +38,41 @@ import (
 type PasswordLoginErrorKind string
 
 const (
-	PasswordLoginUnavailable  PasswordLoginErrorKind = "unavailable"
-	PasswordLoginRateLimited  PasswordLoginErrorKind = "rate_limited"
-	PasswordLoginBlocked      PasswordLoginErrorKind = "blocked"
-	PasswordLoginUnsupported  PasswordLoginErrorKind = "unsupported_bootstrap"
-	PasswordLoginRejected     PasswordLoginErrorKind = "rejected"
-	PasswordLoginChallenge    PasswordLoginErrorKind = "challenge"
-	PasswordLoginBadResponse  PasswordLoginErrorKind = "bad_response"
-	PasswordLoginRegionLocked PasswordLoginErrorKind = "region_locked"
+	PasswordLoginUnavailable          PasswordLoginErrorKind = "unavailable"
+	PasswordLoginRateLimited          PasswordLoginErrorKind = "rate_limited"
+	PasswordLoginBlocked              PasswordLoginErrorKind = "blocked"
+	PasswordLoginUnsupported          PasswordLoginErrorKind = "unsupported_bootstrap"
+	PasswordLoginRejected             PasswordLoginErrorKind = "rejected"
+	PasswordLoginChallenge            PasswordLoginErrorKind = "challenge"
+	PasswordLoginBadResponse          PasswordLoginErrorKind = "bad_response"
+	PasswordLoginRegionLocked         PasswordLoginErrorKind = "region_locked"
+	PasswordLoginUnsupportedChallenge PasswordLoginErrorKind = "unsupported_challenge"
 )
 
 type PasswordLoginError struct {
 	Kind       PasswordLoginErrorKind
 	Stage      string
 	Status     int
+	Diagnostic *PasswordLoginDiagnostic
 	checkpoint *PasswordCheckpoint
+}
+
+// PasswordLoginDiagnostic contains only non-sensitive checkpoint metadata.
+type PasswordLoginDiagnostic struct {
+	PageKind          string   `json:"page_kind"`
+	HasSessionCookie  bool     `json:"has_session_cookie"`
+	HasCSRFCookie     bool     `json:"has_csrf_cookie"`
+	RecognizedForm    bool     `json:"recognized_form"`
+	HasCompletion     bool     `json:"has_completion"`
+	HasHydration      bool     `json:"has_hydration"`
+	HydrationParsed   bool     `json:"hydration_parsed"`
+	RequestStage      string   `json:"request_stage,omitempty"`
+	ActionKinds       []string `json:"action_kinds,omitempty"`
+	ActionTargets     []string `json:"action_targets,omitempty"`
+	HasChallengeRoute bool     `json:"has_challenge_route,omitempty"`
+	ActionStructure   []string `json:"action_structure,omitempty"`
+	ScreenURLKind     string   `json:"screen_url_kind,omitempty"`
+	ChallengeScreen   bool     `json:"challenge_screen,omitempty"`
 }
 
 func (e *PasswordLoginError) Checkpoint() *PasswordCheckpoint {
@@ -95,6 +115,19 @@ func NewPasswordLoginClient(client *http.Client) *PasswordLoginClient {
 		headers: defaultBrowserHeaders.Clone(),
 		baseURL: "https://www.linkedin.com",
 	}
+}
+
+// SetUserAgent sets the browser identity for login and subsequent checkpoints.
+func (c *PasswordLoginClient) SetUserAgent(userAgent string) error {
+	if c == nil {
+		return ErrClientIsNil
+	}
+	headers, err := BrowserHeadersWithUserAgent(c.headers, userAgent)
+	if err != nil {
+		return err
+	}
+	c.headers = headers
+	return nil
 }
 
 const maxLoginResponseBytes = 8 << 20
@@ -284,6 +317,9 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 			return &PasswordLoginSession{Cookies: c.jar, BrowserHeaders: c.headers.Clone()}, nil
 		}
 	}
+	if location := c.challengeNavigation(data); location != nil {
+		return nil, c.checkpointError(ctx, location, stage, resp.StatusCode)
+	}
 	if result.ChallengeRoute != nil && requestID != passwordChallengeRouteRequest {
 		screenID := "com.linkedin.sdui.flagshipnav.login.Login"
 		if screen := bootstrapHeaders.Get("X-Li-Leaf-Screen-Id"); strings.HasPrefix(screen, "com.linkedin.sdui.") {
@@ -296,7 +332,45 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 		}
 		return c.postAuthentication(ctx, passwordChallengeRouteRequest, body, bootstrapHeaders, "challenge_route", refererPath)
 	}
-	return nil, &PasswordLoginError{Kind: PasswordLoginBadResponse, Stage: "completion", Status: resp.StatusCode}
+	diagnostic := &PasswordLoginDiagnostic{RequestStage: stage, HasSessionCookie: c.jar.GetCookie("li_at") != "", HasCSRFCookie: c.jar.GetCookie(LinkedInCookieJSESSIONID) != "", HasChallengeRoute: result.ChallengeRoute != nil}
+	diagnostic.ActionStructure = safeLoginActionStructure(data)
+	diagnostic.ScreenURLKind = c.challengeScreenURLKind(data)
+	diagnostic.ChallengeScreen = hasChallengeScreen(data)
+	for _, action := range result.Response.CompletionAction.Actions {
+		kind := "other"
+		switch action.Type {
+		case "proto.sdui.actions.core.ServerRequest":
+			kind = "server_request"
+		case "proto.sdui.actions.core.ReplaceComponent":
+			kind = "replace_component"
+		case "proto.sdui.actions.core.Navigate":
+			kind = "navigate"
+		}
+		diagnostic.ActionKinds = append(diagnostic.ActionKinds, kind)
+		target := "none"
+		if raw := action.Value.Content.URL.URLValue.URL; raw != "" {
+			target = "other"
+			if parsed, err := url.Parse(raw); err == nil {
+				switch {
+				case parsed.IsAbs() && !c.sameOrigin(parsed):
+					target = "external"
+				case strings.HasPrefix(parsed.Path, "/checkpoint/"):
+					target = "checkpoint"
+				case parsed.Path == "/feed" || parsed.Path == "/feed/":
+					target = "feed"
+				case parsed.Path == "/login" || parsed.Path == "/login/":
+					target = "login"
+				case parsed.Path == "/authwall":
+					target = "authwall"
+				}
+			}
+		}
+		diagnostic.ActionTargets = append(diagnostic.ActionTargets, target)
+	}
+	if diagnostic.ChallengeScreen {
+		return nil, &PasswordLoginError{Kind: PasswordLoginUnsupportedChallenge, Stage: "challenge_screen", Status: resp.StatusCode, Diagnostic: diagnostic}
+	}
+	return nil, &PasswordLoginError{Kind: PasswordLoginBadResponse, Stage: "completion", Status: resp.StatusCode, Diagnostic: diagnostic}
 }
 
 func IsPasswordLoginError(err error, kind PasswordLoginErrorKind) bool {

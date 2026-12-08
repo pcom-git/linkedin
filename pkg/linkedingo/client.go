@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -46,6 +48,25 @@ var defaultBrowserHeaders = http.Header{
 	"Sec-Ch-Ua-Platform":          {SecCHPlatform},
 	"Sec-Ch-Ua-Mobile":            {SecCHMobile},
 	"Sec-Ch-Prefers-Color-Scheme": {SecCHPrefersColorScheme},
+}
+
+// BrowserHeadersWithUserAgent returns independent headers for a user-supplied
+// UA, removing default client hints that might describe a different browser.
+func BrowserHeadersWithUserAgent(headers http.Header, userAgent string) (http.Header, error) {
+	if len(userAgent) == 0 || len(userAgent) > 1024 || strings.TrimSpace(userAgent) != userAgent || strings.IndexFunc(userAgent, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		return nil, errors.New("invalid user_agent")
+	}
+	result := headers.Clone()
+	if result == nil {
+		result = make(http.Header)
+	}
+	result.Set("User-Agent", userAgent)
+	for key := range result {
+		if strings.HasPrefix(strings.ToLower(key), "sec-ch-") {
+			delete(result, key)
+		}
+	}
+	return result, nil
 }
 
 type Client struct {
@@ -120,6 +141,13 @@ func NewClient(ctx context.Context, userEntityURN URN, jar *StringCookieJar, pag
 
 func (c *Client) IsLoggedIn() bool {
 	return !c.loggedOut.Load() && c.jar.GetCookie(LinkedInCookieJSESSIONID) != ""
+}
+
+// SetHTTPTransport configures outgoing requests. Call before starting realtime.
+func (c *Client) SetHTTPTransport(transport http.RoundTripper) {
+	if c != nil && transport != nil {
+		c.http.Transport = transport
+	}
 }
 
 func (c *Client) onAuthRejected(ctx context.Context, err error) {

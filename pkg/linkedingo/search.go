@@ -14,10 +14,12 @@ import (
 const searchProfileType = "com.linkedin.voyager.dash.identity.profile.Profile"
 
 type SearchResult struct {
-	ProfileURN     URN
-	FirstName      string
-	LastName       string
-	ProfilePicture *VectorImage
+	ProfileURN       URN
+	FirstName        string
+	LastName         string
+	ProfilePicture   *VectorImage
+	Headline         string
+	PublicIdentifier string
 }
 
 type searchResponse struct {
@@ -25,11 +27,13 @@ type searchResponse struct {
 }
 
 type searchProfile struct {
-	Type           string                `json:"$type,omitempty"`
-	EntityURN      URN                   `json:"entityUrn,omitempty"`
-	FirstName      string                `json:"firstName,omitempty"`
-	LastName       string                `json:"lastName,omitempty"`
-	ProfilePicture *searchProfilePicture `json:"profilePicture,omitempty"`
+	Type             string                `json:"$type,omitempty"`
+	EntityURN        URN                   `json:"entityUrn,omitempty"`
+	FirstName        string                `json:"firstName,omitempty"`
+	LastName         string                `json:"lastName,omitempty"`
+	ProfilePicture   *searchProfilePicture `json:"profilePicture,omitempty"`
+	Headline         string                `json:"headline,omitempty"`
+	PublicIdentifier string                `json:"publicIdentifier,omitempty"`
 }
 
 type searchProfilePicture struct {
@@ -75,10 +79,12 @@ func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, e
 			continue
 		}
 		results = append(results, SearchResult{
-			ProfileURN:     inc.EntityURN,
-			FirstName:      inc.FirstName,
-			LastName:       inc.LastName,
-			ProfilePicture: inc.ProfilePicture.vectorImage(),
+			ProfileURN:       inc.EntityURN,
+			FirstName:        inc.FirstName,
+			LastName:         inc.LastName,
+			ProfilePicture:   inc.ProfilePicture.vectorImage(),
+			Headline:         inc.Headline,
+			PublicIdentifier: inc.PublicIdentifier,
 		})
 	}
 
