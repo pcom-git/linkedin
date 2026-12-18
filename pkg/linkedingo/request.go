@@ -41,12 +41,13 @@ func (c *Client) getCSRFToken() string {
 type authedRequest struct {
 	parseErr error
 
-	method      string
-	url         *url.URL
-	header      http.Header
-	queryParams url.Values
-	rawQuery    string
-	body        io.Reader
+	method        string
+	url           *url.URL
+	header        http.Header
+	queryParams   url.Values
+	rawQuery      string
+	body          io.Reader
+	contentLength int64
 
 	skipSessionCheck bool
 
@@ -54,7 +55,8 @@ type authedRequest struct {
 }
 
 var (
-	ErrTokenInvalidated = errors.New("access token is no longer valid")
+	ErrTokenInvalidated  = errors.New("access token is no longer valid")
+	errAuthCookieCleared = fmt.Errorf("%w: authentication cookie was deleted", ErrTokenInvalidated)
 )
 
 // ResponseError is returned when LinkedIn answers with a non-2xx status. It is a typed
@@ -115,8 +117,8 @@ func (c *Client) checkHTTPRedirect(req *http.Request, via []*http.Request) error
 	}
 	respCookies := req.Response.Cookies()
 	for _, cookie := range respCookies {
-		if cookie.Name == "li_at" && (cookie.Expires.Unix() == 0 || cookie.Value == "delete me") {
-			return fmt.Errorf("%w: %s cookie was deleted", ErrTokenInvalidated, cookie.Name)
+		if cookie.Name == "li_at" && (cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && !cookie.Expires.After(time.Now())) || cookie.Value == "delete me") {
+			return errAuthCookieCleared
 		}
 	}
 	// Don't allow redirects
@@ -265,8 +267,15 @@ func (a *authedRequest) WithWebpageHeaders() *authedRequest {
 }
 
 var reqIDCounter atomic.Int64
+
+// An interrupted mutation may already have taken effect. Never replay it implicitly.
+var ErrWriteOutcomeUnknown = errors.New("write outcome is unknown")
 var ErrClientIsNil = errors.New("client is nil")
 var ErrMissingGraphQLData = errors.New("graphql response is missing data")
+
+func (a *authedRequest) readOnly() bool {
+	return a.method == http.MethodHead || a.method == http.MethodGet && a.url.Path != "/uas/logout"
+}
 
 func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 	if a == nil {
@@ -290,10 +299,20 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 	log := zerolog.Ctx(ctx).With().
 		Int64("req_id", reqID).
 		Str("method", a.method).
-		Stringer("url", a.url).
+		Str("host", a.url.Hostname()).
 		Logger()
 	ctx = log.WithContext(ctx)
 
+	if !a.readOnly() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		resp, err := a.doRawRetry(ctx)
+		if err != nil && !errors.Is(err, ErrTokenInvalidated) {
+			return nil, fmt.Errorf("%w: %w", ErrWriteOutcomeUnknown, err)
+		}
+		return resp, err
+	}
 	retryIn := 2 * time.Second
 	for retryCount := 0; ; retryCount++ {
 		start := time.Now()
@@ -307,18 +326,18 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 				_ = resp.Body.Close()
 				logEvt.Int("status", resp.StatusCode)
 			}
-			logEvt.Err(err).
+			logEvt.Str("error_type", fmt.Sprintf("%T", err)).
 				Dur("duration", dur).
 				Msg("Failed to send request")
 			return nil, err
 		} else if err != nil {
 			if retryCount >= 5 {
-				log.Err(err).
+				log.Error().Str("error_type", fmt.Sprintf("%T", err)).
 					Dur("duration", dur).
 					Msg("Failed to send request, not retrying anymore")
 				return nil, err
 			}
-			log.Warn().Err(err).
+			log.Warn().Str("error_type", fmt.Sprintf("%T", err)).
 				Dur("duration", dur).
 				Dur("retry_in", retryIn).
 				Msg("Failed to send request, retrying")
@@ -370,6 +389,9 @@ func (a *authedRequest) doRawRetry(ctx context.Context) (*http.Response, error) 
 		return nil, fmt.Errorf("failed to prepare request: %w", err)
 	}
 	req.Header = a.header
+	if a.contentLength > 0 {
+		req.ContentLength = a.contentLength
+	}
 
 	resp, err := a.client.http.Do(req)
 	if err != nil {
@@ -397,6 +419,9 @@ func (a *authedRequest) Do(ctx context.Context, out any) (*http.Response, error)
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			respErr.readBody(resp.Body)
 		}
+		if resp.StatusCode >= 500 && !a.readOnly() {
+			return resp, fmt.Errorf("%w: %w", ErrWriteOutcomeUnknown, respErr)
+		}
 		return resp, respErr
 	}
 
@@ -406,6 +431,9 @@ func (a *authedRequest) Do(ctx context.Context, out any) (*http.Response, error)
 
 	err = json.NewDecoder(resp.Body).Decode(out)
 	if err != nil {
+		if !a.readOnly() {
+			return resp, fmt.Errorf("%w: failed to decode response body: %w", ErrWriteOutcomeUnknown, err)
+		}
 		return resp, fmt.Errorf("failed to decode response body: %w", err)
 	}
 	return resp, nil

@@ -132,20 +132,23 @@ func (c *Client) BlockUser(ctx context.Context, target URN, displayName string) 
 	// Replaying an uncertain block could repeat a non-idempotent account mutation.
 	response, err := request.doRawRetry(ctx)
 	if err != nil {
-		return fmt.Errorf("block request outcome is unknown: %w", err)
+		return fmt.Errorf("%w: block request failed: %w", ErrWriteOutcomeUnknown, err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode >= 500 {
+		return fmt.Errorf("%w: %w", ErrWriteOutcomeUnknown, &ResponseError{StatusCode: response.StatusCode})
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return &ResponseError{StatusCode: response.StatusCode}
 	}
 	if _, err = io.Copy(io.Discard, response.Body); err != nil {
-		return fmt.Errorf("failed to read block response: %w", err)
+		return fmt.Errorf("%w: failed to read block response: %w", ErrWriteOutcomeUnknown, err)
 	}
 	users, _, err = c.GetBlockedUsers(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to verify block: %w", err)
+		return fmt.Errorf("%w: failed to verify block: %w", ErrWriteOutcomeUnknown, err)
 	} else if !slices.Contains(users, target) {
-		return fmt.Errorf("LinkedIn did not confirm the block")
+		return fmt.Errorf("%w: LinkedIn did not confirm the block", ErrWriteOutcomeUnknown)
 	}
 	return nil
 }

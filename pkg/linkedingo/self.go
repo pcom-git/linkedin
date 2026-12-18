@@ -18,6 +18,7 @@ package linkedingo
 
 import (
 	"context"
+	"errors"
 	"net/http"
 )
 
@@ -59,5 +60,11 @@ func (c *Client) Logout(ctx context.Context) error {
 	_, err := c.newAuthedRequest(http.MethodGet, linkedInLogoutURL).
 		WithQueryParam("csrfToken", c.getCSRFToken()).
 		Do(ctx, nil)
+	// LinkedIn can acknowledge logout with a redirect that expires li_at.
+	// This is the expected effect only for logout. A bare redirect or a
+	// transport failure is still an error and must not discard local state.
+	if errors.Is(err, errAuthCookieCleared) {
+		return nil
+	}
 	return err
 }

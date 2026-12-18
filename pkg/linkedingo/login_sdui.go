@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -39,7 +40,15 @@ import (
 const (
 	passwordAuthenticationRequest = "com.linkedin.sdui.requests.login.authenticate"
 	passwordChallengeRouteRequest = "com.linkedin.sdui.requests.challenges.routeToChallengeRequest"
+	appChallengeStatusRequest     = "com.linkedin.sdui.requests.challenges.fetchChallengeStatus"
+	challengeVerifyRequest        = "com.linkedin.sdui.requests.challenges.verifyChallengeRequest"
+	challengeShownRequest         = "com.linkedin.sdui.requests.trustintervention.recordChallengeShownAuditLog"
+	appChallengeScreen            = "com.linkedin.sdui.flagshipnav.trustinterventions.AppChallengeTriggerScreen"
 )
+
+func serverRequestPath(requestID string) string {
+	return "/flagship-web/rsc-action/actions/server-request?sduiid=" + requestID
+}
 
 type loginBinding struct {
 	Key       string `json:"key"`
@@ -54,6 +63,8 @@ type passwordLoginPage struct {
 	ScreenID   string
 	Encryption *loginEncryption
 }
+
+var errPasswordActionMissing = errors.New("password authentication action was not found")
 
 // parsePasswordLoginPage reads the server's React hydration data as data.
 // There can be several login panels, including Google, passkeys and profile-based login.
@@ -72,7 +83,7 @@ func parsePasswordLoginPage(body []byte) (*passwordLoginPage, error) {
 		return nil, err
 	}
 	if page == nil {
-		return nil, errors.New("password authentication action was not found")
+		return nil, errPasswordActionMissing
 	}
 	page.Encryption = encryption
 	return page, nil
@@ -110,9 +121,8 @@ func visitLoginHydration(body []byte, visit func(id string, value any)) error {
 			if decoder.Decode(&chunks) != nil {
 				return errors.New("unsupported login bootstrap")
 			}
-			for _, chunk := range chunks {
-				visitFlightRows([]byte(chunk), visit)
-			}
+			// A JSON row may span several transport chunks.
+			visitFlightRows([]byte(strings.Join(chunks, "")), visit)
 			return nil
 		}
 	}
@@ -164,10 +174,7 @@ func findCheckpointCompletion(value any, depth int) *passwordLoginPage {
 				args := object(action["requestedArguments"])
 				payload := object(args["payload"])
 				states, hasStates := args["requestedStateKeys"].([]any)
-				validProof := func(key string) bool {
-					value, _ := payload[key].(string)
-					return value != "" && len(value) <= 8192 && !strings.HasPrefix(value, "$")
-				}
+				validProof := func(key string) bool { return validLoginProof(payload, key) }
 				if wrapper["$type"] == "proto.sdui.actions.core.ServerRequest" && action["requestId"] == passwordAuthenticationRequest &&
 					payload["authenticationType"] == "AuthenticationType_UNKNOWN" && hasStates && len(states) == 0 &&
 					validProof("chpToken") && (validProof("vcd") || (validProof("challengeId") && validProof("encryptedRecognizedDeviceFlag"))) {
@@ -185,6 +192,99 @@ func findCheckpointCompletion(value any, depth int) *passwordLoginPage {
 			if page := findCheckpointCompletion(child, depth+1); page != nil {
 				return page
 			}
+		}
+	}
+	return nil
+}
+
+func validLoginProof(payload map[string]any, key string) bool {
+	value, _ := payload[key].(string)
+	return value != "" && len(value) <= 8192 && !strings.HasPrefix(value, "$")
+}
+
+// findServerRequest returns the first ServerRequest action value with the given request ID.
+func findServerRequest(value any, requestID string, depth int) map[string]any {
+	if depth > 100 {
+		return nil
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		if value["requestId"] == requestID && object(value["requestedArguments"]) != nil {
+			return value
+		}
+		for _, child := range value {
+			if action := findServerRequest(child, requestID, depth+1); action != nil {
+				return action
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if action := findServerRequest(child, requestID, depth+1); action != nil {
+				return action
+			}
+		}
+	}
+	return nil
+}
+
+// A page can also contain requests for alternate authentication methods.
+// Never select a challenge solely by map iteration order.
+func visitServerRequests(v any, requestID string, depth int, fn func(map[string]any)) {
+	if depth > 100 {
+		return
+	}
+	switch v := v.(type) {
+	case map[string]any:
+		if v["requestId"] == requestID && object(v["requestedArguments"]) != nil {
+			fn(v)
+		}
+		for _, item := range v {
+			visitServerRequests(item, requestID, depth+1, fn)
+		}
+	case []any:
+		for _, item := range v {
+			visitServerRequests(item, requestID, depth+1, fn)
+		}
+	}
+}
+
+func screenChallengeID(action map[string]any) string {
+	payload := object(object(action["requestedArguments"])["payload"])
+	id, _ := object(payload["flowData"])["challengeId"].(string)
+	return id
+}
+
+func findChallengeCompletion(actions []any, expected string) map[string]any {
+	var found map[string]any
+	ambiguous := false
+	visitServerRequests(actions, passwordAuthenticationRequest, 0, func(action map[string]any) {
+		args := object(action["requestedArguments"])
+		payload := object(args["payload"])
+		states, hasStates := args["requestedStateKeys"].([]any)
+		if payload["authenticationType"] != "AuthenticationType_UNKNOWN" || !hasStates || len(states) != 0 ||
+			!validLoginProof(payload, "chpToken") || !validLoginProof(payload, "challengeId") ||
+			(expected != "" && payload["challengeId"] != expected) {
+			return
+		}
+		if found == nil {
+			found = action
+		} else if !reflect.DeepEqual(action, found) {
+			ambiguous = true
+		}
+	})
+	if ambiguous {
+		return nil
+	}
+	return found
+}
+
+func findAppChallengeScreen(actions []any) map[string]any {
+	for _, item := range actions {
+		wrapper := object(item)
+		screen := object(object(object(wrapper["value"])["content"])["screen"])
+		flowData := object(object(object(screen["requestedArguments"])["payload"])["flowData"])
+		if wrapper["$type"] == "proto.sdui.actions.core.Navigate" && screen["screenId"] == appChallengeScreen && isInlineText(flowData["challengeId"]) {
+			return screen
 		}
 	}
 	return nil
@@ -301,6 +401,8 @@ func marshalLoginAction(action map[string]any, states []any, screenID string) ([
 type passwordLoginResponse struct {
 	InlineCredentialError bool           `json:"-"`
 	ChallengeRoute        map[string]any `json:"-"`
+	AppChallenge          map[string]any `json:"-"`
+	ChallengeCompletion   map[string]any `json:"-"`
 	Response              *struct {
 		Errors           []json.RawMessage `json:"errors"`
 		IsRetryable      bool              `json:"isRetryable"`
@@ -340,7 +442,7 @@ func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
 				result.InlineCredentialError = true
 			}
 		}
-		result.ChallengeRoute = findChallengeRoute(data)
+		result.ChallengeRoute, result.AppChallenge, result.ChallengeCompletion = findChallengeActions(data)
 		return &result, nil
 	}
 	return nil, errors.New("login response record was not found")
@@ -379,25 +481,28 @@ func isInlineText(value any) bool {
 	return strings.TrimSpace(text) != "" && !strings.HasPrefix(text, "$")
 }
 
-func findChallengeRoute(data []byte) map[string]any {
+func findChallengeActions(data []byte) (route, appScreen, appCompletion map[string]any) {
 	var raw struct {
 		Response struct {
 			CompletionAction struct {
-				Actions []map[string]any `json:"actions"`
+				Actions []any `json:"actions"`
 			} `json:"completionAction"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(data, &raw) != nil {
-		return nil
+		return nil, nil, nil
 	}
-	for _, wrapper := range raw.Response.CompletionAction.Actions {
+	actions := raw.Response.CompletionAction.Actions
+	for _, item := range actions {
+		wrapper := object(item)
 		action := object(wrapper["value"])
 		flowData := object(object(object(action["requestedArguments"])["payload"])["flowData"])
 		if wrapper["$type"] == "proto.sdui.actions.core.ServerRequest" && action["requestId"] == passwordChallengeRouteRequest && isInlineText(flowData["challengeId"]) {
-			return action
+			route = action
+			break
 		}
 	}
-	return nil
+	return route, findAppChallengeScreen(actions), findChallengeCompletion(actions, screenChallengeID(route))
 }
 
 // challengeNavigation finds an unambiguous same-origin checkpoint URL inside a
@@ -668,4 +773,40 @@ func (e *loginEncryption) encrypt(value string) (string, error) {
 	}
 	token := append([]byte{1, 1}, ciphertext...)
 	return base64.RawURLEncoding.EncodeToString(token), nil
+}
+
+// Report only a fixed screen family. A name alone cannot establish which
+// action the member can take or whether a usable challenge is pending.
+func challengeScreenKind(body []byte) string {
+	kind := "other_challenge_screen"
+	visitFlightRows(body, func(id string, value any) {
+		if id != "0" {
+			return
+		}
+		actions, _ := object(object(object(value)["response"])["completionAction"])["actions"].([]any)
+		for _, item := range actions {
+			action := object(item)
+			if action["$type"] != "proto.sdui.actions.core.Navigate" {
+				continue
+			}
+			screen := object(object(object(action["value"])["content"])["screen"])
+			name, _ := screen["screenId"].(string)
+			if !strings.HasPrefix(name, "com.linkedin.sdui.") {
+				continue
+			}
+			switch {
+			case name == appChallengeScreen:
+				kind = "app_challenge_screen"
+			case codeScreenKind(name) != "":
+				kind = codeScreenKind(name)
+			case strings.Contains(name, "Email"):
+				kind = "email_challenge_screen"
+			case strings.Contains(name, "Sms") || strings.Contains(name, "SMS"):
+				kind = "sms_challenge_screen"
+			case strings.Contains(name, "Pin") || strings.Contains(name, "Code"):
+				kind = "code_challenge_screen"
+			}
+		}
+	})
+	return kind
 }

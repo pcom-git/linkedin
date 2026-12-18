@@ -75,6 +75,7 @@ type Client struct {
 	jar            *StringCookieJar
 	userEntityURN  URN
 
+	realtimeConnected atomic.Bool
 	realtimeSessionID uuid.UUID
 	realtimeCancelFn  context.CancelFunc
 	realtimeWaitGroup sync.WaitGroup
@@ -141,6 +142,11 @@ func NewClient(ctx context.Context, userEntityURN URN, jar *StringCookieJar, pag
 
 func (c *Client) IsLoggedIn() bool {
 	return !c.loggedOut.Load() && c.jar.GetCookie(LinkedInCookieJSESSIONID) != ""
+}
+
+// IsRealtimeConnected reports a confirmed live stream, independently of stored credentials.
+func (c *Client) IsRealtimeConnected() bool {
+	return c != nil && c.realtimeConnected.Load() && c.IsLoggedIn()
 }
 
 // SetHTTPTransport configures outgoing requests. Call before starting realtime.

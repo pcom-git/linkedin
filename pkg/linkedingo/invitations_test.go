@@ -45,7 +45,13 @@ func TestConnectionStatusOnlyMatchedRelationship(t *testing.T) {
 		{`{"elements":[{"entityUrn":"urn:li:fsd_profile:target","*memberRelationship":"rel1"}],"included":[{"entityUrn":"rel2","memberDistance":"DISTANCE_1"},{"entityUrn":"rel1","memberDistance":"DISTANCE_2"}]}`, "not_connected"},
 		{`{"elements":[{"entityUrn":"urn:li:fsd_profile:target"}],"included":[{"memberDistance":"DISTANCE_1"}]}`, "unknown"},
 	} {
-		c := postTestClient(func(*http.Request) (*http.Response, error) {
+		c := postTestClient(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/connections") {
+				if tc.want != "unknown" {
+					t.Fatal("unexpected relationship fallback")
+				}
+				return voyagerReply(`{"data":{"elements":[]}}`), nil
+			}
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 		})
 		got, err := c.GetConnectionStatus(context.Background(), NewURN("urn:li:fsd_profile:target"))

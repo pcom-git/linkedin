@@ -18,6 +18,8 @@ package linkedingo
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -132,15 +134,34 @@ type Message struct {
 	Body                    AttributedText          `json:"body,omitempty"`
 	Subject                 string                  `json:"subject,omitempty"`
 	DeliveredAt             jsontime.UnixMilli      `json:"deliveredAt,omitempty"`
-	EntityURN               URN                     `json:"entityUrn,omitempty"`
+	EntityURN               URN                     `json:"entityUrn,omitzero"`
 	Sender                  MessagingParticipant    `json:"sender,omitempty"`
 	MessageBodyRenderFormat MessageBodyRenderFormat `json:"messageBodyRenderFormat,omitempty"`
-	BackendConversationURN  URN                     `json:"backendConversationUrn,omitempty"`
+	BackendConversationURN  URN                     `json:"backendConversationUrn,omitzero"`
 	Conversation            Conversation            `json:"conversation,omitempty"`
-	ConversationURN         URN                     `json:"conversationUrn,omitempty"`
+	ConversationURN         URN                     `json:"conversationUrn,omitzero"`
 	RenderContent           []RenderContent         `json:"renderContent,omitempty"`
 	RenderContentFallback   string                  `json:"renderContentFallbackText,omitempty"`
 	ReactionSummaries       []ReactionSummary       `json:"reactionSummaries,omitempty"`
+}
+
+// LinkedIn often sends only conversation.entityUrn in history and realtime
+// events. Expose the same conversationUrn as on a send receipt. The backend
+// messagingThread URN is a different identifier and cannot address a chat.
+func (m *Message) UnmarshalJSON(data []byte) error {
+	type wireMessage Message
+	var decoded wireMessage
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.ConversationURN.IsEmpty() {
+		decoded.ConversationURN = URN{}
+		if nested := decoded.Conversation.EntityURN; nested.prefix == "urn:li:msg_conversation" && !nested.IsEmpty() {
+			decoded.ConversationURN = nested
+		}
+	}
+	*m = Message(decoded)
+	return nil
 }
 
 func (m Message) MessageID() networkid.MessageID {
@@ -227,32 +248,39 @@ func (c *Client) SendMessage(ctx context.Context, conversationURN URN, body Send
 		ConversationState: conversationState,
 	}
 
-	var messageSentResponse MessageSentResponse
-	_, err := c.newAuthedRequest(http.MethodPost, linkedInVoyagerMessagingDashMessengerMessagesURL).
-		WithJSONPayload(payload).
-		WithQueryParam("action", "createMessage").
-		WithCSRF().
-		WithContentType(contentTypePlaintextUTF8).
-		WithXLIHeaders().
-		Do(ctx, &messageSentResponse)
-	if err != nil {
-		return nil, err
-	}
-
-	return &messageSentResponse, nil
+	return c.createMessage(ctx, payload)
 }
 
 func (c *Client) NewChat(ctx context.Context, title string, participants []URN) (*MessageSentResponse, error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
-	transactionID := uuid.NewString()
+	return c.NewChatWithMessage(ctx, title, participants, SendMessageBody{Text: "New chat"})
+}
+
+// NewChatWithMessage creates a thread with the intended first message in one operation.
+func (c *Client) NewChatWithMessage(ctx context.Context, title string, participants []URN, body SendMessageBody) (*MessageSentResponse, error) {
+	return c.newChat(ctx, title, participants, body, nil)
+}
+
+// NewChatWithImage creates a one-to-one thread with an uploaded image as
+// the first message. It never sends a separate greeting.
+func (c *Client) NewChatWithImage(ctx context.Context, recipient URN, body SendMessageBody, image SendFile) (*MessageSentResponse, error) {
+	if recipient.IsEmpty() || image.AssetURN.IsEmpty() {
+		return nil, errors.New("recipient and image asset are required")
+	}
+	return c.newChat(ctx, "", []URN{recipient}, body, []SendRenderContent{{File: &image}})
+}
+
+func (c *Client) newChat(ctx context.Context, title string, participants []URN, body SendMessageBody, render []SendRenderContent) (*MessageSentResponse, error) {
+	if c == nil {
+		return nil, ErrClientIsNil
+	}
 	payload := sendMessagePayload{
 		Message: SendMessage{
-			Body: SendMessageBody{
-				Text: "New chat",
-			},
-			OriginToken: transactionID,
+			RenderContentUnions: render,
+			Body:                body,
+			OriginToken:         uuid.NewString(),
 		},
 		MailboxURN:        c.userEntityURN.AsFsdProfile(),
 		TrackingID:        random.String(16),
@@ -260,6 +288,10 @@ func (c *Client) NewChat(ctx context.Context, title string, participants []URN) 
 		ConversationTitle: title,
 	}
 
+	return c.createMessage(ctx, payload)
+}
+
+func (c *Client) createMessage(ctx context.Context, payload sendMessagePayload) (*MessageSentResponse, error) {
 	var messageSentResponse MessageSentResponse
 	_, err := c.newAuthedRequest(http.MethodPost, linkedInVoyagerMessagingDashMessengerMessagesURL).
 		WithJSONPayload(payload).
@@ -272,6 +304,12 @@ func (c *Client) NewChat(ctx context.Context, title string, participants []URN) 
 		return nil, err
 	}
 
+	if messageSentResponse.Data.EntityURN.IsEmpty() {
+		return nil, ErrWriteOutcomeUnknown
+	}
+	if payload.Message.ConversationURN == nil && messageSentResponse.Data.ConversationURN.IsEmpty() {
+		return nil, ErrWriteOutcomeUnknown
+	}
 	return &messageSentResponse, nil
 }
 
@@ -405,11 +443,16 @@ func (c *Client) GetFeedDashUpdates(ctx context.Context, updateURN URN) (*Includ
 		if data.Thumbnail == nil && item.Thumbnail != nil {
 			data.Thumbnail = item.Thumbnail
 		}
-		if data.Commentary == nil && item.EntityURN.String() == updateURN.String() {
+		if item.EntityURN != nil && *item.EntityURN == updateURN {
+			data.EntityURN = item.EntityURN
+			data.Type = item.Type
 			data.Commentary = item.Commentary
 			data.Actor = item.Actor
 			data.Content = item.Content
 		}
+	}
+	if data.EntityURN == nil {
+		return nil, ErrMissingGraphQLData
 	}
 	return data, nil
 }

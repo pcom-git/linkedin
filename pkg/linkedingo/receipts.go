@@ -89,5 +89,18 @@ func (c *Client) doMarkConversationRead(ctx context.Context, read bool, convURNs
 	for _, convErr := range result.Errors {
 		errs = append(errs, &ResponseError{StatusCode: convErr.Status})
 	}
-	return &result, errors.Join(errs...)
+	if len(errs) > 0 {
+		return &result, errors.Join(errs...)
+	}
+	// Rest.li can return HTTP 200 with an individual failure or missing result.
+	for _, conv := range convURNs {
+		entry, ok := result.Results[conv.URNString()]
+		if !ok || entry.Status == 0 {
+			return &result, ErrWriteOutcomeUnknown
+		}
+		if entry.Status < 200 || entry.Status >= 300 {
+			return &result, &ResponseError{StatusCode: entry.Status}
+		}
+	}
+	return &result, nil
 }

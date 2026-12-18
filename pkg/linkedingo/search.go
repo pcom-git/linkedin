@@ -50,7 +50,7 @@ func (p *searchProfilePicture) vectorImage() *VectorImage {
 }
 
 func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, error) {
-	log := zerolog.Ctx(ctx).With().Str("action", "linkedin_search").Str("keywords", keywords).Logger()
+	log := zerolog.Ctx(ctx).With().Str("action", "linkedin_search").Logger()
 
 	var raw json.RawMessage
 	_, err := c.newAuthedRequest(http.MethodGet, linkedInVoyagerGraphQLURL).
@@ -66,16 +66,20 @@ func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, e
 		return nil, err
 	}
 
+	if _, err := unwrapVoyager(raw); err != nil {
+		return nil, err
+	}
 	var response searchResponse
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return nil, fmt.Errorf("failed to parse search response: %w", err)
 	}
 
+	if response.Included == nil {
+		return nil, ErrMissingGraphQLData
+	}
 	results := []SearchResult{}
-	skippedTypes := map[string]int{}
 	for _, inc := range response.Included {
 		if inc.Type != searchProfileType {
-			skippedTypes[inc.Type]++
 			continue
 		}
 		results = append(results, SearchResult{
@@ -91,11 +95,8 @@ func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, e
 	log.Debug().
 		Int("included_count", len(response.Included)).
 		Int("result_count", len(results)).
-		Interface("skipped_types", skippedTypes).
+		Int("skipped_count", len(response.Included)-len(results)).
 		Msg("Parsed LinkedIn search results")
-	if len(results) == 0 {
-		log.Debug().RawJSON("response", raw).Msg("LinkedIn search returned no usable results")
-	}
 
 	return results, nil
 }

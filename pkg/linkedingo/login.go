@@ -73,6 +73,7 @@ type PasswordLoginDiagnostic struct {
 	ActionStructure   []string `json:"action_structure,omitempty"`
 	ScreenURLKind     string   `json:"screen_url_kind,omitempty"`
 	ChallengeScreen   bool     `json:"challenge_screen,omitempty"`
+	ChallengeIssue    string   `json:"challenge_issue,omitempty"`
 }
 
 func (e *PasswordLoginError) Checkpoint() *PasswordCheckpoint {
@@ -95,6 +96,8 @@ type PasswordLoginClient struct {
 	jar     *StringCookieJar
 	headers http.Header
 	baseURL string
+
+	challengeCompletion map[string]any
 }
 
 func NewPasswordLoginClient(client *http.Client) *PasswordLoginClient {
@@ -185,6 +188,8 @@ func (c *PasswordLoginClient) request(ctx context.Context, stage, method, path s
 
 func (c *PasswordLoginClient) bootstrap(ctx context.Context) (*passwordLoginPage, http.Header, error) {
 	path := "/login"
+	refreshes := 0
+	anonymous := c.jar.GetCookie("li_at") == "" && c.jar.GetCookie(LinkedInCookieJSESSIONID) == ""
 	for range 5 {
 		data, resp, err := c.request(ctx, "bootstrap", http.MethodGet, path, nil, http.Header{
 			"Accept": {"text/html,application/xhtml+xml"},
@@ -210,6 +215,34 @@ func (c *PasswordLoginClient) bootstrap(ctx context.Context) (*passwordLoginPage
 			return nil, nil, &PasswordLoginError{Kind: PasswordLoginBadResponse, Stage: "bootstrap", Status: resp.StatusCode}
 		}
 		page, err := parsePasswordLoginPage(data)
+		// The ordinary login page can arrive with just the login-token
+		// panel. Reinitialize only an incomplete anonymous page. Never
+		// restart an existing session, credential submission or challenge.
+		if errors.Is(err, errPasswordActionMissing) && anonymous && path == "/login" &&
+			c.jar.GetCookie("li_at") == "" && bytes.Contains(data, []byte(passwordAuthenticationRequest)) &&
+			bytes.Contains(data, []byte("flagshipnav.login.Login")) &&
+			bytes.Contains(data, []byte("AuthenticationType_LOGIN_TOKEN")) &&
+			!bytes.Contains(data, []byte("AuthenticationType_PASSWORD")) &&
+			!bytes.Contains(data, []byte("/checkpoint/")) &&
+			!bytes.Contains(data, []byte("challengeId")) &&
+			!bytes.Contains(data, []byte("/authwall")) {
+			if refreshes < 2 {
+				refreshes++
+				select {
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				case <-time.After(time.Duration(refreshes) * 350 * time.Millisecond):
+				}
+				// Form bindings and page cookies must originate in the same
+				// bootstrap. Do not carry partial form state into the next GET.
+				c.jar = NewEmptyStringCookieJar()
+				c.http.Jar = c.jar
+				continue
+			}
+			return nil, nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "bootstrap", Status: resp.StatusCode, Diagnostic: &PasswordLoginDiagnostic{
+				PageKind: "login_without_password_form", HasHydration: true, HydrationParsed: true, RequestStage: "bootstrap",
+			}}
+		}
 		if err != nil {
 			return nil, nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "bootstrap", Status: resp.StatusCode}
 		}
@@ -227,6 +260,7 @@ func (c *PasswordLoginClient) Login(ctx context.Context, identifier, password st
 	if strings.TrimSpace(identifier) == "" || password == "" {
 		return nil, &PasswordLoginError{Kind: PasswordLoginRejected, Stage: "input"}
 	}
+	c.challengeCompletion = nil
 	page, bootstrapHeaders, err := c.bootstrap(ctx)
 	if err != nil {
 		return nil, err
@@ -245,11 +279,10 @@ func (c *PasswordLoginClient) Login(ctx context.Context, identifier, password st
 	return c.postAuthentication(ctx, passwordAuthenticationRequest, body, bootstrapHeaders, "authenticate", "/login")
 }
 
-func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID string, body []byte, bootstrapHeaders http.Header, stage, refererPath string) (*PasswordLoginSession, error) {
-	defer clear(body)
+func (c *PasswordLoginClient) rscHeaders(bootstrapHeaders http.Header, refererPath, pageKey string) http.Header {
 	version := bootstrapHeaders.Get("X-Li-Application-Version")
 	if version == "" {
-		return nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "bootstrap_headers"}
+		return nil
 	}
 	trackingID := bootstrapHeaders.Get("X-Li-Page-Instance-Tracking-Id")
 	if trackingID == "" {
@@ -266,7 +299,7 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 		"displayWidth":     1920,
 		"displayHeight":    1080,
 	}))
-	headers := http.Header{
+	return http.Header{
 		"Accept":                         {"*/*"},
 		"Content-Type":                   {"application/json"},
 		"Origin":                         {c.baseURL},
@@ -276,14 +309,22 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 		"X-Li-Application-Version":       {version},
 		"X-Li-Application-Instance":      {bootstrapHeaders.Get("X-Li-Application-Instance")},
 		"X-Li-Page-Instance-Tracking-Id": {trackingID},
-		"X-Li-Anchor-Page-Key":           {"d_flagship3_login"},
-		"X-Li-Page-Instance":             {"urn:li:page:d_flagship3_login;" + trackingID},
+		"X-Li-Anchor-Page-Key":           {pageKey},
+		"X-Li-Page-Instance":             {"urn:li:page:" + pageKey + ";" + trackingID},
 		"X-Li-Track":                     {string(tracking)},
 		"Sec-Fetch-Dest":                 {"empty"},
 		"Sec-Fetch-Mode":                 {"cors"},
 		"Sec-Fetch-Site":                 {"same-origin"},
 	}
-	data, resp, err := c.request(ctx, stage, http.MethodPost, "/flagship-web/rsc-action/actions/server-request?sduiid="+requestID, body, headers)
+}
+
+func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID string, body []byte, bootstrapHeaders http.Header, stage, refererPath string) (*PasswordLoginSession, error) {
+	defer clear(body)
+	headers := c.rscHeaders(bootstrapHeaders, refererPath, "d_flagship3_login")
+	if headers == nil {
+		return nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "bootstrap_headers"}
+	}
+	data, resp, err := c.request(ctx, stage, http.MethodPost, serverRequestPath(requestID), body, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +341,9 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 	}
 	if len(result.Response.Errors) > 0 || result.InlineCredentialError {
 		return nil, &PasswordLoginError{Kind: PasswordLoginRejected, Stage: stage, Status: resp.StatusCode}
+	}
+	if result.ChallengeCompletion != nil {
+		c.challengeCompletion = result.ChallengeCompletion
 	}
 	for _, action := range result.Response.CompletionAction.Actions {
 		location := action.Value.Content.URL.URLValue.URL
@@ -320,6 +364,24 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 	if location := c.challengeNavigation(data); location != nil {
 		return nil, c.checkpointError(ctx, location, stage, resp.StatusCode)
 	}
+	if result.AppChallenge != nil && c.challengeCompletion != nil {
+		if app := newAppChallenge(result.AppChallenge, c.challengeCompletion); app != nil {
+			checkpoint := &PasswordCheckpoint{client: c, path: refererPath, headers: bootstrapHeaders, app: app}
+			return nil, &PasswordLoginError{Kind: PasswordLoginChallenge, Stage: stage, Status: resp.StatusCode, checkpoint: checkpoint}
+		}
+	}
+	var challengeIssue string
+	if c.challengeCompletion != nil && stage == "challenge_route" {
+		screen, issue := emailChallengeScreen(data, c.challengeCompletion)
+		challengeIssue = issue
+		if screen != nil {
+			cp := &PasswordCheckpoint{client: c, path: refererPath, headers: bootstrapHeaders}
+			if err := cp.openEmailChallenge(ctx, screen, c.challengeCompletion); err != nil {
+				return nil, err
+			}
+			return nil, &PasswordLoginError{Kind: PasswordLoginChallenge, Stage: stage, Status: resp.StatusCode, checkpoint: cp}
+		}
+	}
 	if result.ChallengeRoute != nil && requestID != passwordChallengeRouteRequest {
 		screenID := "com.linkedin.sdui.flagshipnav.login.Login"
 		if screen := bootstrapHeaders.Get("X-Li-Leaf-Screen-Id"); strings.HasPrefix(screen, "com.linkedin.sdui.") {
@@ -336,6 +398,14 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 	diagnostic.ActionStructure = safeLoginActionStructure(data)
 	diagnostic.ScreenURLKind = c.challengeScreenURLKind(data)
 	diagnostic.ChallengeScreen = hasChallengeScreen(data)
+	if diagnostic.ChallengeScreen {
+		diagnostic.PageKind = challengeScreenKind(data)
+		diagnostic.HasCompletion = c.challengeCompletion != nil
+		diagnostic.ChallengeIssue = challengeIssue
+		if !diagnostic.HasCompletion {
+			diagnostic.ChallengeIssue = "missing_completion"
+		}
+	}
 	for _, action := range result.Response.CompletionAction.Actions {
 		kind := "other"
 		switch action.Type {

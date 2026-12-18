@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"runtime/debug"
 	"time"
@@ -41,10 +42,16 @@ const (
 	realtimeMaxBackoff   = 5 * time.Minute
 	realtimeStableUptime = time.Minute
 
+	realtimeHandshakeTimeout         = 30 * time.Second
+	realtimeHeartbeatTimeout         = 15 * time.Second
+	realtimeHeartbeatInterval        = time.Minute
+	realtimeHeartbeatFailureLimit    = 2
 	realtimeHeartbeatRejectionWindow = 5 * time.Minute
 )
 
 var errHeartbeatRejected = errors.New("heartbeat rejected")
+var errHeartbeatUnavailable = errors.New("no successful heartbeat on this stream")
+var errHandshakeTimeout = fmt.Errorf("realtime handshake: %w", context.DeadlineExceeded)
 
 //go:embed x-li-recipe-map.json
 var realtimeRecipeMapJSON []byte
@@ -73,6 +80,9 @@ type Heartbeat struct{}
 type ClientConnection struct {
 	ID     uuid.UUID `json:"id"`
 	SessID uuid.UUID `json:"-"`
+	// Reconnected marks the first ready event of a new stream after a
+	// previously ready stream ended in this RealtimeConnect loop.
+	Reconnected bool `json:"-"`
 }
 
 type DecoratedEvent struct {
@@ -126,8 +136,41 @@ func (c *Client) RealtimeConnect(ctx context.Context) error {
 	return nil
 }
 
+// Limit a single heartbeat without setting a deadline on the event stream.
+func (c *Client) sendRealtimeHeartbeat(ctx context.Context, userURN string, isFirst bool) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, realtimeHeartbeatTimeout)
+	defer cancel()
+	resp, err := c.newAuthedRequest(http.MethodPost, linkedInRealtimeHeartbeatURL).
+		WithQueryParam("action", "sendHeartbeat").
+		WithHeader("accept", "*/*").
+		WithContentType(contentTypePlaintextUTF8).
+		WithCSRF().
+		WithHeader("origin", "https://www.linkedin.com").
+		WithHeader("Priority", "u=1, i").
+		WithXLIHeaders().
+		WithJSONPayload(map[string]any{
+			"isFirstHeartbeat":  isFirst,
+			"isLastHeartbeat":   false,
+			"realtimeSessionId": c.realtimeSessionID.String(),
+			"mpName":            "voyager-web",
+			"mpVersion":         c.serviceVersion,
+			"clientId":          "voyager-web",
+			"actorUrn":          userURN,
+			"contextUrns":       []string{userURN},
+		}).
+		WithoutSessionCheck().
+		DoRaw(ctx)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
 func (c *Client) runHeartbeatsLoop(ctx context.Context, stopStream context.CancelCauseFunc) {
 	isFirst := true
+	hadSuccess := false
+	failures := 0
 	userURN := c.userEntityURN.WithPrefix("urn", "li", "fsd_profile").String()
 
 	log := zerolog.Ctx(ctx).With().Str("user_urn", userURN).Logger()
@@ -137,39 +180,36 @@ func (c *Client) runHeartbeatsLoop(ctx context.Context, stopStream context.Cance
 	for {
 		log.Debug().Stringer("realtime_session_id", c.realtimeSessionID).Msg("Sending heartbeat")
 
-		resp, err := c.newAuthedRequest(http.MethodPost, linkedInRealtimeHeartbeatURL).
-			WithQueryParam("action", "sendHeartbeat").
-			WithHeader("accept", "*/*").
-			WithContentType(contentTypePlaintextUTF8).
-			WithCSRF().
-			WithHeader("origin", "https://www.linkedin.com").
-			WithHeader("Priority", "u=1, i").
-			WithXLIHeaders().
-			WithJSONPayload(map[string]any{
-				"isFirstHeartbeat":  isFirst,
-				"isLastHeartbeat":   false,
-				"realtimeSessionId": c.realtimeSessionID.String(),
-				"mpName":            "voyager-web",
-				"mpVersion":         c.serviceVersion,
-				"clientId":          "voyager-web",
-				"actorUrn":          userURN,
-				"contextUrns":       []string{userURN},
-			}).
-			WithoutSessionCheck().
-			DoRaw(ctx)
-		if errors.Is(err, context.Canceled) {
-			log.Info().Msg("Heartbeats loop canceled")
+		status, err := c.sendRealtimeHeartbeat(ctx, userURN, isFirst)
+		var networkErr net.Error
+		timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout())
+		switch {
+		case ctx.Err() != nil:
 			return
-		} else if err != nil {
-			log.Err(err).Msg("Failed to send heartbeat")
+		case status == http.StatusUnauthorized:
+			// Keep authentication rejection separate from transient failures.
+			stopStream(fmt.Errorf("%w: %w", errHeartbeatRejected, &ResponseError{StatusCode: status}))
+			return
+		case err != nil && !timedOut:
+			// A broken transport does not need another probe.
 			stopStream(fmt.Errorf("failed to send heartbeat: %w", err))
 			return
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized {
-			log.Warn().Msg("Heartbeat rejected, reconnecting to recheck the session")
-			stopStream(fmt.Errorf("%w: %w", errHeartbeatRejected, &ResponseError{StatusCode: resp.StatusCode}))
-			return
+		case status >= 200 && status < 300:
+			hadSuccess = true
+			failures = 0
+		default:
+			failures++
+			log.Warn().Int("status", status).Int("consecutive_failures", failures).Msg("Realtime heartbeat failed")
+			if failures >= realtimeHeartbeatFailureLimit {
+				if err == nil {
+					err = &ResponseError{StatusCode: status}
+				}
+				if !hadSuccess {
+					err = fmt.Errorf("%w: %w", errHeartbeatUnavailable, err)
+				}
+				stopStream(fmt.Errorf("consecutive realtime heartbeat failures: %w", err))
+				return
+			}
 		}
 
 		isFirst = false
@@ -177,7 +217,7 @@ func (c *Client) runHeartbeatsLoop(ctx context.Context, stopStream context.Cance
 		case <-ctx.Done():
 			log.Info().Msg("Heartbeats loop canceled")
 			return
-		case <-time.After(time.Minute):
+		case <-time.After(realtimeHeartbeatInterval):
 		}
 	}
 }
@@ -189,14 +229,21 @@ func (c *Client) realtimeConnectLoop(ctx context.Context) {
 
 	backoff := realtimeMinBackoff
 	var lastHeartbeatRejection time.Time
+	var hadReadyStream bool
 
 	// Continually reconnect to the realtime connection endpoint until the context is done
 	for {
-		uptime, err := c.readRealtimeStream(ctx)
+		uptime, err := c.readRealtimeStream(ctx, hadReadyStream)
+		// Include normal EOFs. Failed handshakes must not erase a pending recovery.
+		if c.realtimeConnected.Swap(false) {
+			hadReadyStream = true
+		}
 		if ctx.Err() != nil || !c.IsLoggedIn() {
 			return
 		}
-		stable := uptime >= realtimeStableUptime
+		// Two failed heartbeats span at least a minute even on a broken stream.
+		// Preserve backoff if this connection never completed a heartbeat.
+		stable := uptime >= realtimeStableUptime && !errors.Is(err, errHeartbeatUnavailable)
 		if stable {
 			backoff = realtimeMinBackoff
 		}
@@ -227,10 +274,14 @@ func (c *Client) realtimeConnectLoop(ctx context.Context) {
 
 // readRealtimeStream connects to the realtime stream and dispatches its events until it ends, returning how long
 // the stream was open and why it ended.
-func (c *Client) readRealtimeStream(ctx context.Context) (time.Duration, error) {
+func (c *Client) readRealtimeStream(ctx context.Context, hadReadyStream bool) (time.Duration, error) {
 	log := zerolog.Ctx(ctx)
 	streamCtx, stopStream := context.WithCancelCause(ctx)
 	defer stopStream(nil)
+	// Cover both HTTP setup and the first ClientConnection event. A deadline
+	// on the request itself would also close an otherwise healthy stream.
+	handshake := time.AfterFunc(realtimeHandshakeTimeout, func() { stopStream(errHandshakeTimeout) })
+	defer handshake.Stop()
 
 	realtimeResp, err := c.newAuthedRequest(http.MethodGet, linkedInRealtimeConnectURL).
 		WithQueryParam("rc", "1").
@@ -239,6 +290,9 @@ func (c *Client) readRealtimeStream(ctx context.Context) (time.Duration, error) 
 		WithHeader("Accept", contentTypeTextEventStream).
 		DoRaw(streamCtx)
 	if err != nil {
+		if streamCtx.Err() != nil {
+			return 0, context.Cause(streamCtx)
+		}
 		return 0, fmt.Errorf("failed to connect: %w", err)
 	}
 	defer realtimeResp.Body.Close()
@@ -258,10 +312,16 @@ func (c *Client) readRealtimeStream(ctx context.Context) (time.Duration, error) 
 	}
 
 	connectedAt := time.Now()
-	c.realtimeWaitGroup.Add(1)
+	heartbeatDone := make(chan struct{})
 	go func() {
-		defer c.realtimeWaitGroup.Done()
+		defer close(heartbeatDone)
 		c.runHeartbeatsLoop(streamCtx, stopStream)
+	}()
+	// Do not rotate the session ID or open another stream while the old
+	// heartbeat can still access the previous session.
+	defer func() {
+		stopStream(nil)
+		<-heartbeatDone
 	}()
 
 	log.Info().Stringer("realtime_session_id", c.realtimeSessionID).Msg("Reading realtime stream")
@@ -279,10 +339,23 @@ func (c *Client) readRealtimeStream(ctx context.Context) (time.Duration, error) 
 		}
 
 		var realtimeEvent RealtimeEvent
-		if err = json.Unmarshal(line[6:], &realtimeEvent); err != nil {
+		// SSE permits both "data: {...}" and "data:{...}".
+		data := bytes.TrimSpace(line[len("data:"):])
+		if len(data) == 0 {
+			continue
+		}
+		if err = json.Unmarshal(data, &realtimeEvent); err != nil {
 			return time.Since(connectedAt), fmt.Errorf("failed to unmarshal realtime event: %w", err)
 		}
 
+		if conn := realtimeEvent.ClientConnection; conn != nil {
+			first := !c.realtimeConnected.Load()
+			if first && !handshake.Stop() {
+				// The timeout won the race with the handshake. Never report ready.
+				return time.Since(connectedAt), errHandshakeTimeout
+			}
+			conn.Reconnected = first && hadReadyStream
+		}
 		c.dispatchRealtimeEvent(ctx, realtimeEvent)
 	}
 }
@@ -305,6 +378,7 @@ func (c *Client) dispatchRealtimeEvent(ctx context.Context, realtimeEvent Realti
 		c.handlers.onHeartbeat(ctx)
 	case realtimeEvent.ClientConnection != nil:
 		log.Info().Msg("Client connected")
+		c.realtimeConnected.Store(true)
 		realtimeEvent.ClientConnection.SessID = c.realtimeSessionID
 		c.handlers.onClientConnection(ctx, realtimeEvent.ClientConnection)
 	case realtimeEvent.DecoratedEvent != nil:

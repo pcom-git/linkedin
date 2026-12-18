@@ -731,3 +731,47 @@ func TestCapturedCheckpointCompletion(t *testing.T) {
 	_, err = marshalLoginAction(page.Action, []any{}, page.ScreenID)
 	require.NoError(t, err)
 }
+
+func TestLoginHydrationSplitAcrossChunks(t *testing.T) {
+	original := passwordBootstrapFixture(t)
+	prefix, data, ok := strings.Cut(original, " = ")
+	require.True(t, ok)
+	var chunks []string
+	require.NoError(t, json.NewDecoder(strings.NewReader(data)).Decode(&chunks))
+	s := strings.Join(chunks, "")
+	i := strings.Index(s, "AuthenticationType_PASSWORD")
+	require.Positive(t, i)
+	body := prefix + " = " + string(mustJSON(t, []string{s[:i], s[i : i+2], s[i+2:]})) + ";</script></html>"
+	page, err := parsePasswordLoginPage([]byte(body))
+	require.NoError(t, err)
+	require.NotNil(t, page)
+}
+
+func TestMissingFormRefreshBoundary(t *testing.T) {
+	const partial = `<script id="rehydrate-data">window.__como_rehydration__ = ["1:{\"screen\":\"com.linkedin.sdui.flagshipnav.login.Login\",\"requestId\":\"com.linkedin.sdui.requests.login.authenticate\",\"requestedArguments\":{\"payload\":{\"authenticationType\":\"AuthenticationType_LOGIN_TOKEN\"}}}\n"];</script>`
+	for _, tc := range []struct {
+		name, body   string
+		status, gets int
+	}{
+		{"partial", partial, 200, 3},
+		{"unrecognized", "<html></html>", 200, 1},
+		{"challenge", partial + "<form action='/checkpoint/challenge'>", 200, 1},
+		{"limited", partial, 429, 1},
+		{"blocked", partial, 403, 1},
+		{"no downgrade", partial + "AuthenticationType_PASSWORD", 200, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gets := 0
+			c := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method != "GET" || r.URL.Path != "/login" {
+					t.Fatal("unexpected credential submission")
+				}
+				gets++
+				return loginHTTPResponse(r, tc.status, tc.body, make(http.Header)), nil
+			})})
+			_, err := c.Login(t.Context(), "fixture@example.invalid", "test")
+			require.Error(t, err)
+			require.Equal(t, tc.gets, gets)
+		})
+	}
+}

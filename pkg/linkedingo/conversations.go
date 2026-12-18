@@ -90,7 +90,7 @@ type TextViewModel struct {
 // com.linkedin.restli.common.CollectionResponse object.
 type CollectionResponse[M, T any] struct {
 	Metadata M   `json:"metadata,omitempty"`
-	Elements []T `json:"elements,omitempty"`
+	Elements []T `json:"elements"`
 }
 
 // ConversationCursorMetadata represents a com.linkedin.messenger.ConversationCursorMetadata object.
@@ -119,7 +119,7 @@ type MessageMetadata struct {
 // Conversation represents a com.linkedin.messenger.Conversation object
 type Conversation struct {
 	Title                    string                           `json:"title,omitempty"`
-	EntityURN                URN                              `json:"entityUrn,omitempty"`
+	EntityURN                URN                              `json:"entityUrn,omitzero"`
 	LastActivityAt           jsontime.UnixMilli               `json:"lastActivityAt,omitempty"`
 	LastReadAt               jsontime.UnixMilli               `json:"lastReadAt,omitempty"`
 	GroupChat                bool                             `json:"groupChat,omitempty"`
@@ -167,7 +167,7 @@ const (
 // com.linkedin.messenger.MessagingParticipant object.
 type MessagingParticipant struct {
 	ParticipantType ParticipantType `json:"participantType,omitempty"`
-	EntityURN       URN             `json:"entityUrn,omitempty"`
+	EntityURN       URN             `json:"entityUrn,omitzero"`
 }
 
 type ParticipantType struct {
@@ -229,6 +229,9 @@ func (c *Client) GetConversationsPage(ctx context.Context, nextCursor string) (*
 	if err != nil {
 		return nil, err
 	}
+	if response.Data.MessengerConversationsByCategoryQuery == nil {
+		return nil, ErrMissingGraphQLData
+	}
 	return response.Data.MessengerConversationsByCategoryQuery, nil
 }
 
@@ -236,19 +239,32 @@ func (c *Client) GetConversationsBySyncToken(ctx context.Context) (*CollectionRe
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
+	page, err := c.GetConversationsSince(ctx, c.conversationsSyncToken)
+	if err != nil {
+		return nil, err
+	}
+	c.conversationsSyncToken = page.Metadata.NewSyncToken
+	c.handlers.onConversationsSyncToken(ctx, page.Metadata.NewSyncToken)
+	return page, nil
+}
+
+// GetConversationsSince keeps the caller's checkpoint independent of other consumers.
+func (c *Client) GetConversationsSince(ctx context.Context, token string) (*CollectionResponse[ConversationSyncMetadata, Conversation], error) {
+	if c == nil {
+		return nil, ErrClientIsNil
+	}
 	zerolog.Ctx(ctx).Info().Msg("Getting conversations")
 	req := c.newAuthedRequest(http.MethodGet, linkedInVoyagerMessagingGraphQLURL)
 	mailboxUrn := url.QueryEscape(c.userEntityURN.WithPrefix("urn", "li", "fsd_profile").String())
-	if c.conversationsSyncToken != "" {
+	if token != "" {
 		req.WithGraphQLQuery(graphQLQueryIDMessengerConversationsWithSyncToken, map[string]string{
 			"mailboxUrn": mailboxUrn,
-			"syncToken":  c.conversationsSyncToken,
+			"syncToken":  url.QueryEscape(token),
 		})
 	} else {
 		req.WithGraphQLQuery(graphQLQueryIDMessengerConversations, map[string]string{
 			"mailboxUrn": mailboxUrn,
 		})
-
 	}
 	var response GraphQlResponse
 	_, err := req.Do(ctx, &response)
@@ -257,10 +273,6 @@ func (c *Client) GetConversationsBySyncToken(ctx context.Context) (*CollectionRe
 	} else if response.Data.MessengerConversationsBySyncToken == nil {
 		return nil, ErrMissingGraphQLData
 	}
-
-	newToken := response.Data.MessengerConversationsBySyncToken.Metadata.NewSyncToken
-	c.conversationsSyncToken = newToken
-	c.handlers.onConversationsSyncToken(ctx, newToken)
 	return response.Data.MessengerConversationsBySyncToken, nil
 }
 

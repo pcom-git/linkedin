@@ -49,6 +49,7 @@ func (c *Client) GetConnections(ctx context.Context, start, count int) (*Connect
 	if start < 0 || count < 1 || count > 100 {
 		return nil, errors.New("invalid pagination")
 	}
+	var raw json.RawMessage
 	var body struct {
 		Data struct {
 			Refs     []string          `json:"*elements"`
@@ -61,22 +62,20 @@ func (c *Client) GetConnections(ctx context.Context, start, count int) (*Connect
 		} `json:"data"`
 		Included []json.RawMessage `json:"included"`
 	}
-	_, err := c.newAuthedRequest(http.MethodGet, "https://www.linkedin.com/voyager/api/relationships/dash/connections").WithQueryParam("q", "search").WithQueryParam("sortType", "RECENTLY_ADDED").WithQueryParam("decorationId", "com.linkedin.voyager.dash.deco.web.mynetwork.ConnectionListWithProfile-16").WithQueryParam("start", strconv.Itoa(start)).WithQueryParam("count", strconv.Itoa(count)).WithCSRF().WithXLIHeaders().WithHeader("accept", contentTypeJSONLinkedInNormalized).Do(ctx, &body)
+	_, err := c.newAuthedRequest(http.MethodGet, "https://www.linkedin.com/voyager/api/relationships/dash/connections").WithQueryParam("q", "search").WithQueryParam("sortType", "RECENTLY_ADDED").WithQueryParam("decorationId", "com.linkedin.voyager.dash.deco.web.mynetwork.ConnectionListWithProfile-16").WithQueryParam("start", strconv.Itoa(start)).WithQueryParam("count", strconv.Itoa(count)).WithCSRF().WithXLIHeaders().WithHeader("accept", contentTypeJSONLinkedInNormalized).Do(ctx, &raw)
 	if err != nil {
+		return nil, err
+	}
+	if _, err = unwrapVoyager(raw); err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(raw, &body); err != nil {
 		return nil, err
 	}
 	if body.Data.Refs == nil && body.Data.Elements == nil {
 		return nil, errors.New("LinkedIn connections response missing elements")
 	}
-	byID := make(map[string]json.RawMessage, len(body.Included))
-	for _, item := range body.Included {
-		var x struct {
-			Entity string `json:"entityUrn"`
-		}
-		if json.Unmarshal(item, &x) == nil && x.Entity != "" {
-			byID[x.Entity] = item
-		}
-	}
+	byID := entityIndex(body.Included)
 	items := body.Data.Elements
 	if body.Data.Refs != nil {
 		items = make([]json.RawMessage, 0, len(body.Data.Refs))
@@ -97,16 +96,24 @@ func (c *Client) GetConnections(ctx context.Context, start, count int) (*Connect
 	}
 	for _, item := range items {
 		var entry struct {
-			ProfileRef string          `json:"*connectedMemberResolutionResult"`
-			Profile    json.RawMessage `json:"connectedMemberResolutionResult"`
-			CreatedAt  int64           `json:"createdAt"`
+			ConnectedMember string          `json:"connectedMember"`
+			ProfileRef      string          `json:"*connectedMemberResolutionResult"`
+			Profile         json.RawMessage `json:"connectedMemberResolutionResult"`
+			CreatedAt       int64           `json:"createdAt"`
 		}
 		if json.Unmarshal(item, &entry) != nil {
 			return nil, errors.New("invalid connection record")
 		}
+		// RECENTLY_ADDED can return only the member URN. An absent optional
+		// decoration does not mean the connection is missing. Resolve it from
+		// this page only, without issuing a separate profile request per row.
+		ref := entry.ProfileRef
+		if ref == "" {
+			ref = entry.ConnectedMember
+		}
 		profile := entry.Profile
-		if entry.ProfileRef != "" {
-			profile = byID[entry.ProfileRef]
+		if ref != "" && byID[ref] != nil {
+			profile = byID[ref]
 		}
 		var member struct {
 			EntityURN        string                `json:"entityUrn"`
@@ -122,7 +129,10 @@ func (c *Client) GetConnections(ctx context.Context, start, count int) (*Connect
 			}
 		}
 		if member.EntityURN == "" {
-			member.EntityURN = entry.ProfileRef
+			member.EntityURN = ref
+		}
+		if (ref != "" && member.EntityURN != ref) || (entry.ConnectedMember != "" && member.EntityURN != entry.ConnectedMember) {
+			return nil, errors.New("connection member and profile do not match")
 		}
 		if !strings.HasPrefix(member.EntityURN, "urn:li:fsd_profile:") || !blockedMemberIdentifierPattern.MatchString(strings.TrimPrefix(member.EntityURN, "urn:li:fsd_profile:")) {
 			return nil, errors.New("connection profile URN missing or invalid")

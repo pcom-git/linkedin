@@ -19,11 +19,14 @@ package linkedingo
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
-	"strconv"
+	"net/url"
+	"strings"
 
 	"maunium.net/go/mautrix/event"
 
@@ -117,8 +120,18 @@ type AudioMetadata struct {
 	URL      string                `json:"url,omitempty"`
 }
 
+func (c *Client) signedMediaRequest(method, rawURL string) *authedRequest {
+	req := c.newAuthedRequest(method, rawURL)
+	// Re-encoding query values can change the signed bytes of a media link.
+	if req != nil && req.url != nil {
+		req.WithRawQuery(req.url.RawQuery)
+	}
+	return req
+}
+
 func (c *Client) DownloadHTTP(ctx context.Context, url string) (*http.Response, error) {
-	resp, err := c.newAuthedRequest(http.MethodGet, url).DoRaw(ctx)
+	req := c.signedMediaRequest(http.MethodGet, url)
+	resp, err := req.DoRaw(ctx)
 	if err != nil {
 		return nil, err
 	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -148,7 +161,7 @@ func (c *Client) DownloadBytes(ctx context.Context, url string) ([]byte, error) 
 }
 
 func (c *Client) getFileInfoFromHeadRequest(ctx context.Context, url string) (info event.FileInfo, filename string, err error) {
-	headResp, err := c.newAuthedRequest(http.MethodHead, url).Do(ctx, nil)
+	headResp, err := c.signedMediaRequest(http.MethodHead, url).Do(ctx, nil)
 	if err != nil {
 		return info, "", err
 	}
@@ -203,11 +216,22 @@ type ActionResponse struct {
 // MediaUploadMetadata represents a
 // com.linkedin.mediauploader.MediaUploadMetadata object.
 type MediaUploadMetadata struct {
-	URN             URN    `json:"urn,omitempty"`
-	SingleUploadURL string `json:"singleUploadUrl,omitempty"`
+	URN             URN               `json:"urn,omitempty"`
+	SingleUploadURL string            `json:"singleUploadUrl,omitempty"`
+	Type            string            `json:"type,omitempty"`
+	Recipes         json.RawMessage   `json:"recipes,omitempty"`
+	Headers         map[string]string `json:"singleUploadHeaders,omitempty"`
 }
 
 func (c *Client) UploadMedia(ctx context.Context, mediaUploadType MediaUploadType, filename, contentType string, size int, r io.Reader) (URN, error) {
+	meta, err := c.uploadMedia(ctx, mediaUploadType, filename, contentType, size, r)
+	if err != nil {
+		return URN{}, err
+	}
+	return meta.URN, nil
+}
+
+func (c *Client) uploadMedia(ctx context.Context, mediaUploadType MediaUploadType, filename, contentType string, size int, r io.Reader) (*MediaUploadMetadata, error) {
 	var uploadMetadata UploadMediaMetadataResponse
 	_, err := c.newAuthedRequest(http.MethodPost, linkedInVoyagerMediaUploadMetadataURL).
 		WithQueryParam("action", "upload").
@@ -222,18 +246,34 @@ func (c *Client) UploadMedia(ctx context.Context, mediaUploadType MediaUploadTyp
 		}).
 		Do(ctx, &uploadMetadata)
 	if err != nil {
-		return URN{}, err
+		return nil, err
 	}
-
-	_, err = c.newAuthedRequest(http.MethodPut, uploadMetadata.Data.Value.SingleUploadURL).
+	meta := uploadMetadata.Data.Value
+	if meta.URN.IsEmpty() || meta.SingleUploadURL == "" || (meta.Type != "" && meta.Type != "SINGLE") {
+		return nil, errors.New("LinkedIn did not provide a single-part upload")
+	}
+	// The upload uses session headers. Check its destination before sending any bytes.
+	u, err := url.Parse(meta.SingleUploadURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" {
+		return nil, errors.New("invalid LinkedIn upload URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "linkedin.com" && !strings.HasSuffix(host, ".linkedin.com") && host != "licdn.com" && !strings.HasSuffix(host, ".licdn.com") {
+		return nil, errors.New("untrusted LinkedIn upload URL")
+	}
+	request := c.newAuthedRequest(http.MethodPut, meta.SingleUploadURL).
+		WithRawQuery(u.RawQuery).
 		WithCSRF().
 		WithoutSessionCheck().
-		WithHeader("content-length", strconv.Itoa(size)).
 		WithContentType(contentType).
-		WithBody(r).
-		Do(ctx, nil)
-	if err != nil {
-		return URN{}, err
+		WithBody(r)
+	// net/http cannot infer Content-Length for a streaming reader.
+	request.contentLength = int64(size)
+	for key, value := range meta.Headers {
+		request.WithHeader(key, value)
 	}
-	return uploadMetadata.Data.Value.URN, nil
+	if _, err = request.Do(ctx, nil); err != nil {
+		return nil, err
+	}
+	return &meta, nil
 }

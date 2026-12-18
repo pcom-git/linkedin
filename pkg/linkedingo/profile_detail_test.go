@@ -29,3 +29,30 @@ func TestGetUserProfileByURNRejectsMismatchedProfile(t *testing.T) {
 		t.Fatal("expected mismatch error")
 	}
 }
+
+func TestPublicProfileRequiresExactResolvedMember(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"data":{"*elements":["urn:li:fsd_profile:a"]},"included":[{"entityUrn":"urn:li:fsd_profile:b","publicIdentifier":"other"},{"entityUrn":"urn:li:fsd_profile:a","publicIdentifier":"alice"}]}`, true},
+		{`{"elements":[{"entityUrn":"urn:li:fsd_profile:a","publicIdentifier":"bob"}]}`, false},
+		{`{"elements":[{"entityUrn":"urn:li:fsd_profile:a"}]}`, false},
+		{`{"elements":[],"errors":[{}]}`, false},
+	} {
+		c := postTestClient(func(r *http.Request) (*http.Response, error) { return voyagerReply(tc.body), nil })
+		_, err := c.GetUserProfileByPublicID(t.Context(), "alice")
+		if (err == nil) != tc.ok {
+			t.Fatalf("%s: %v", tc.body, err)
+		}
+	}
+}
+
+func TestGraphQLPartialDataRejected(t *testing.T) {
+	c := postTestClient(func(r *http.Request) (*http.Response, error) {
+		return voyagerReply(`{"data":{"messengerConversationsByCategoryQuery":{"elements":[]}},"errors":[{"message":"denied"}]}`), nil
+	})
+	if _, err := c.GetConversationsPage(t.Context(), ""); err == nil {
+		t.Fatal("accepted partial page")
+	}
+}
