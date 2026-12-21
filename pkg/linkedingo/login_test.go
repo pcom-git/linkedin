@@ -346,6 +346,50 @@ func TestPasswordLoginFailuresDoNotRetryOrLeak(t *testing.T) {
 	}
 }
 
+func TestPasswordLoginRejectionDiagnostics(t *testing.T) {
+	inline := func(text string) string {
+		return fmt.Sprintf(`{"$type":"proto.sdui.actions.core.ReplaceComponent","value":{"content":{"newComponent":{"viewTrackingSpecs":{"viewName":"identifier-password-inline-feedback"},"textProps":{"children":[%q]}}}}}`, text)
+	}
+	generic := inline("private-sentinel")
+	explicit := inline("Wrong email or password.")
+	for _, tc := range []struct {
+		name, errors, actions, page string
+	}{
+		{"provider errors", `[{"message":"private-sentinel"}]`, "", "authentication_errors"},
+		{"unspecified feedback", "[]", generic, "login_feedback"},
+		{"credential error", "[]", explicit, "credential_error"},
+		{"specific after generic", "[]", generic + "," + explicit, "credential_error"},
+		{"specific before generic", "[]", explicit + "," + generic, "credential_error"},
+		{"mixed error sources", `[{"message":"private-sentinel"}]`, explicit, "authentication_errors"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts := 0
+			client := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					return loginBootstrapResponse(t, req), nil
+				}
+				posts++
+				body := fmt.Sprintf(`0:{"response":{"errors":%s,"completionAction":{"actions":[%s]}}}`, tc.errors, tc.actions)
+				return loginHTTPResponse(req, 200, body, nil), nil
+			})})
+			session, err := client.Login(context.Background(), "alex@example.invalid", "password-sentinel")
+			var loginErr *PasswordLoginError
+			require.ErrorAs(t, err, &loginErr)
+			require.Nil(t, session)
+			require.Nil(t, loginErr.Checkpoint())
+			require.Equal(t, PasswordLoginRejected, loginErr.Kind)
+			require.Equal(t, "authenticate", loginErr.Stage)
+			require.NotNil(t, loginErr.Diagnostic)
+			assert.Equal(t, tc.page, loginErr.Diagnostic.PageKind)
+			data, err := json.Marshal(loginErr)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), "sentinel")
+			assert.NotContains(t, string(data), "Wrong email")
+			assert.Equal(t, 1, posts)
+		})
+	}
+}
+
 func TestPasswordLoginRejectsCrossOriginBootstrap(t *testing.T) {
 	calls := 0
 	client := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(req *http.Request) (*http.Response, error) {

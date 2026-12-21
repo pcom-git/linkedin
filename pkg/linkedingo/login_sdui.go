@@ -399,11 +399,11 @@ func marshalLoginAction(action map[string]any, states []any, screenID string) ([
 }
 
 type passwordLoginResponse struct {
-	InlineCredentialError bool           `json:"-"`
-	ChallengeRoute        map[string]any `json:"-"`
-	AppChallenge          map[string]any `json:"-"`
-	ChallengeCompletion   map[string]any `json:"-"`
-	Response              *struct {
+	RejectionPage       string         `json:"-"`
+	ChallengeRoute      map[string]any `json:"-"`
+	AppChallenge        map[string]any `json:"-"`
+	ChallengeCompletion map[string]any `json:"-"`
+	Response            *struct {
 		Errors           []json.RawMessage `json:"errors"`
 		IsRetryable      bool              `json:"isRetryable"`
 		CompletionAction struct {
@@ -437,9 +437,22 @@ func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
 		} else if result.Response == nil {
 			return nil, fmt.Errorf("login response doesn't have envelope")
 		}
-		for _, action := range result.Response.CompletionAction.Actions {
-			if action.Type == "proto.sdui.actions.core.ReplaceComponent" && hasInlineCredentialError(action.Value.Content.NewComponent, false, 0) {
-				result.InlineCredentialError = true
+		// Never expose arbitrary provider text as a rejection reason. A generic
+		// error or inline notice alone doesn't establish incorrect credentials.
+		if len(result.Response.Errors) > 0 {
+			result.RejectionPage = "authentication_errors"
+		} else {
+			for _, action := range result.Response.CompletionAction.Actions {
+				if action.Type != "proto.sdui.actions.core.ReplaceComponent" {
+					continue
+				}
+				feedback := inlineLoginFeedback(action.Value.Content.NewComponent, false, 0)
+				if feedback != "" {
+					result.RejectionPage = feedback
+				}
+				if feedback == "credential_error" {
+					break
+				}
 			}
 		}
 		result.ChallengeRoute, result.AppChallenge, result.ChallengeCompletion = findChallengeActions(data)
@@ -449,31 +462,41 @@ func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
 }
 
 // Certain errors are reported inline in the hydration data, rather than as a top-level error.
-func hasInlineCredentialError(value any, feedback bool, depth int) bool {
+func inlineLoginFeedback(value any, feedback bool, depth int) string {
 	if depth > 100 {
-		return false
+		return ""
+	}
+	kind := ""
+	visit := func(child any) bool {
+		childKind := inlineLoginFeedback(child, feedback, depth+1)
+		if childKind != "" {
+			kind = childKind
+		}
+		return kind == "credential_error"
 	}
 	switch value := value.(type) {
 	case map[string]any:
 		feedback = feedback || object(value["viewTrackingSpecs"])["viewName"] == "identifier-password-inline-feedback"
 		if children, _ := object(value["textProps"])["children"].([]any); feedback && slices.ContainsFunc(children, isInlineText) {
-			return true
+			kind = "login_feedback"
 		}
 		for _, child := range value {
-			if hasInlineCredentialError(child, feedback, depth+1) {
-				return true
+			if visit(child) {
+				break
 			}
 		}
 	case []any:
 		for _, child := range value {
-			if hasInlineCredentialError(child, feedback, depth+1) {
-				return true
+			if visit(child) {
+				break
 			}
 		}
 	case string:
-		return feedback && value == "Wrong email or password."
+		if feedback && value == "Wrong email or password." {
+			return "credential_error"
+		}
 	}
-	return false
+	return kind
 }
 
 func isInlineText(value any) bool {

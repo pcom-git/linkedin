@@ -339,8 +339,16 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to parse password login response")
 		return nil, &PasswordLoginError{Kind: PasswordLoginBadResponse, Stage: stage, Status: resp.StatusCode}
 	}
-	if len(result.Response.Errors) > 0 || result.InlineCredentialError {
-		return nil, &PasswordLoginError{Kind: PasswordLoginRejected, Stage: stage, Status: resp.StatusCode}
+	if result.RejectionPage != "" {
+		failure := &PasswordLoginError{Kind: PasswordLoginRejected, Stage: stage, Status: resp.StatusCode}
+		if stage == "authenticate" {
+			failure.Diagnostic = &PasswordLoginDiagnostic{
+				PageKind: result.RejectionPage, RequestStage: stage,
+				HasSessionCookie: c.jar.GetCookie("li_at") != "",
+				HasCSRFCookie:    c.jar.GetCookie(LinkedInCookieJSESSIONID) != "",
+			}
+		}
+		return nil, failure
 	}
 	if result.ChallengeCompletion != nil {
 		c.challengeCompletion = result.ChallengeCompletion
