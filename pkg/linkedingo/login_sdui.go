@@ -18,9 +18,12 @@ package linkedingo
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -28,11 +31,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"golang.org/x/net/html"
 )
@@ -44,6 +51,8 @@ const (
 	challengeVerifyRequest        = "com.linkedin.sdui.requests.challenges.verifyChallengeRequest"
 	challengeShownRequest         = "com.linkedin.sdui.requests.trustintervention.recordChallengeShownAuditLog"
 	appChallengeScreen            = "com.linkedin.sdui.flagshipnav.trustinterventions.AppChallengeTriggerScreen"
+	passwordEncryptionSchemeV1    = "EncryptionScheme_AES_GCM_RSA_2048_OAEP_SHA256_v1"
+	passwordEncryptionSchemeV2    = "EncryptionScheme_AES_GCM_RSA_2048_OAEP_SHA256_v2"
 )
 
 func serverRequestPath(requestID string) string {
@@ -57,35 +66,47 @@ type loginBinding struct {
 }
 
 type passwordLoginPage struct {
-	Action     map[string]any
-	Arguments  map[string]any
-	Payload    map[string]any
-	ScreenID   string
-	Encryption *loginEncryption
+	Action              map[string]any
+	Arguments           map[string]any
+	Payload             map[string]any
+	ScreenID            string
+	RefererPath         string
+	Encryption          *loginEncryption
+	PasswordEncryptions map[string]*passwordEncryption
 }
 
-var errPasswordActionMissing = errors.New("password authentication action was not found")
+var (
+	errPasswordActionMissing = errors.New("password authentication action was not found")
+	errAmbiguousPasswordForm = errors.New("password form has conflicting authentication arguments")
+)
 
 // parsePasswordLoginPage reads the server's React hydration data as data.
 // There can be several login panels, including Google, passkeys and profile-based login.
 func parsePasswordLoginPage(body []byte) (*passwordLoginPage, error) {
 	var page *passwordLoginPage
+	var selectionErr error
 	var encryption *loginEncryption
+	passwordEncryptions := map[string]*passwordEncryption{}
 	err := visitLoginHydration(body, func(_ string, value any) {
-		if page == nil {
-			page = findPasswordAction(value, 0)
+		if page == nil && selectionErr == nil {
+			page, selectionErr = findPasswordAction(value, 0)
 		}
 		if encryption == nil {
 			encryption = findLoginEncryption(value, 0)
 		}
+		findPasswordEncryptions(value, passwordEncryptions, 0)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if selectionErr != nil {
+		return nil, selectionErr
 	}
 	if page == nil {
 		return nil, errPasswordActionMissing
 	}
 	page.Encryption = encryption
+	page.PasswordEncryptions = passwordEncryptions
 	return page, nil
 }
 
@@ -119,7 +140,11 @@ func visitLoginHydration(body []byte, visit func(id string, value any)) error {
 			var chunks []string
 			decoder := json.NewDecoder(strings.NewReader(strings.TrimSpace(text[1:])))
 			if decoder.Decode(&chunks) != nil {
-				return errors.New("unsupported login bootstrap")
+				var ok bool
+				chunks, ok = parseJSStringArray(strings.TrimSpace(text[1:]))
+				if !ok {
+					return errors.New("unsupported login bootstrap")
+				}
 			}
 			// A JSON row may span several transport chunks.
 			visitFlightRows([]byte(strings.Join(chunks, "")), visit)
@@ -129,16 +154,9 @@ func visitLoginHydration(body []byte, visit func(id string, value any)) error {
 }
 
 func visitFlightRows(data []byte, visit func(id string, value any)) {
-	for row := range bytes.SplitSeq(data, []byte{'\n'}) {
-		id, data, ok := bytes.Cut(row, []byte{':'})
-		if !ok {
-			continue
-		}
-		var value any
-		if json.Unmarshal(data, &value) != nil {
-			continue // Other Flight row types are not action JSON.
-		}
-		visit(string(id), value)
+	rows, textRows := parseFlightStream(data)
+	for _, row := range rows {
+		visit(row.id, expandCompactActions(row.value, textRows, 0))
 	}
 }
 
@@ -290,9 +308,9 @@ func findAppChallengeScreen(actions []any) map[string]any {
 	return nil
 }
 
-func findPasswordAction(value any, depth int) *passwordLoginPage {
+func findPasswordAction(value any, depth int) (*passwordLoginPage, error) {
 	if depth > 100 {
-		return nil
+		return nil, nil
 	}
 	switch value := value.(type) {
 	case map[string]any:
@@ -307,23 +325,40 @@ func findPasswordAction(value any, depth int) *passwordLoginPage {
 			}
 			if _, err := page.binding("identifier"); err == nil {
 				if _, err = page.binding("password"); err == nil {
-					return page
+					return page, nil
 				}
 			}
 		}
-		for _, child := range value {
-			if result := findPasswordAction(child, depth+1); result != nil {
-				return result
+		// A JSON object has no action order. Reject conflicting arguments
+		// before sending credentials. Break ties between equivalent forms
+		// by key so Go map iteration cannot change the submitted action.
+		var selected *passwordLoginPage
+		var selectedKey string
+		for key, child := range value {
+			candidate, err := findPasswordAction(child, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if candidate == nil {
+				continue
+			}
+			if selected != nil && !reflect.DeepEqual(selected.Arguments, candidate.Arguments) {
+				return nil, errAmbiguousPasswordForm
+			}
+			if selected == nil || key < selectedKey {
+				selected, selectedKey = candidate, key
 			}
 		}
+		return selected, nil
 	case []any:
+		// Arrays retain the order declared by the page.
 		for _, child := range value {
-			if result := findPasswordAction(child, depth+1); result != nil {
-				return result
+			if result, err := findPasswordAction(child, depth+1); err != nil || result != nil {
+				return result, err
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (p *passwordLoginPage) binding(name string) (loginBinding, error) {
@@ -357,7 +392,22 @@ func (p *passwordLoginPage) request(identifier, password string) ([]byte, error)
 		if err != nil {
 			return nil, err
 		}
-		if binding.Encrypted {
+		pe := p.PasswordEncryptions[binding.Key]
+		// A modern password input can coexist with the legacy page key.
+		// Never fall back to the legacy format when a modern scheme is
+		// declared but the matching field configuration was not found.
+		if field.name == "password" {
+			scheme, _ := p.Payload["passwordEncryptionScheme"].(string)
+			if strings.HasPrefix(strings.ToUpper(scheme), "ENCRYPTIONSCHEME_AES_GCM_") && (pe == nil || !strings.EqualFold(pe.Scheme, scheme)) {
+				return nil, errUnsupportedLoginEncryption
+			}
+		}
+		if pe != nil {
+			field.value, err = pe.encrypt(field.value)
+			if err != nil {
+				return nil, err
+			}
+		} else if binding.Encrypted {
 			field.value, err = p.Encryption.encrypt(field.value)
 			if err != nil {
 				return nil, err
@@ -425,13 +475,18 @@ type passwordLoginResponse struct {
 }
 
 func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
-	for line := range bytes.SplitSeq(body, []byte{'\n'}) {
-		id, data, found := bytes.Cut(line, []byte{':'})
-		if !found || string(id) != "0" {
+	rows, textRows := parseFlightStream(body)
+	for _, row := range rows {
+		if row.id != "0" {
 			continue
 		}
+		expanded := expandCompactActions(row.value, textRows, 0)
+		data, err := json.Marshal(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal expanded login response: %w", err)
+		}
 		var result passwordLoginResponse
-		err := json.Unmarshal(data, &result)
+		err = json.Unmarshal(data, &result)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse login response: %w", err)
 		} else if result.Response == nil {
@@ -446,7 +501,7 @@ func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
 				if action.Type != "proto.sdui.actions.core.ReplaceComponent" {
 					continue
 				}
-				feedback := inlineLoginFeedback(action.Value.Content.NewComponent, false, 0)
+				feedback := inlineLoginFeedback(action.Value.Content.NewComponent)
 				if feedback != "" {
 					result.RejectionPage = feedback
 				}
@@ -461,41 +516,46 @@ func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
 	return nil, errors.New("login response record was not found")
 }
 
-// Certain errors are reported inline in the hydration data, rather than as a top-level error.
-func inlineLoginFeedback(value any, feedback bool, depth int) string {
-	if depth > 100 {
-		return ""
-	}
-	kind := ""
-	visit := func(child any) bool {
-		childKind := inlineLoginFeedback(child, feedback, depth+1)
-		if childKind != "" {
-			kind = childKind
+// Only inspect the feedback component's rendered text. The same error
+// strings can also occur in tracking labels, templates and Flight keys.
+func inlineLoginFeedback(component any) string {
+	var kind string
+	var walk func(any, bool, bool, int)
+	walk = func(value any, feedback, text bool, depth int) {
+		if depth > 100 || kind == "credential_error" {
+			return
 		}
-		return kind == "credential_error"
-	}
-	switch value := value.(type) {
-	case map[string]any:
-		feedback = feedback || object(value["viewTrackingSpecs"])["viewName"] == "identifier-password-inline-feedback"
-		if children, _ := object(value["textProps"])["children"].([]any); feedback && slices.ContainsFunc(children, isInlineText) {
-			kind = "login_feedback"
-		}
-		for _, child := range value {
-			if visit(child) {
-				break
+		switch v := value.(type) {
+		case map[string]any:
+			if v["hidden"] == true {
+				return
+			}
+			feedback = feedback || object(v["viewTrackingSpecs"])["viewName"] == "identifier-password-inline-feedback"
+			if props := object(v["props"]); props != nil {
+				walk(props, feedback, false, depth+1)
+			}
+			walk(v["children"], feedback, text, depth+1)
+			if feedback {
+				walk(object(v["textProps"])["children"], true, true, depth+1)
+			}
+		case []any:
+			if len(v) >= 4 && v[0] == "$" {
+				// Flight elements store props after the type and key.
+				walk(object(v[3]), feedback, text, depth+1)
+				return
+			}
+			for _, child := range v {
+				walk(child, feedback, text, depth+1)
+			}
+		case string:
+			if feedback && v == "Wrong email or password." {
+				kind = "credential_error"
+			} else if feedback && text && isInlineText(v) {
+				kind = "login_feedback"
 			}
 		}
-	case []any:
-		for _, child := range value {
-			if visit(child) {
-				break
-			}
-		}
-	case string:
-		if feedback && value == "Wrong email or password." {
-			return "credential_error"
-		}
 	}
+	walk(component, false, false, 0)
 	return kind
 }
 
@@ -756,21 +816,154 @@ func findLoginEncryption(value any, depth int) *loginEncryption {
 
 var errUnsupportedLoginEncryption = errors.New("unsupported login field encryption")
 
+type passwordEncryption struct {
+	Scheme       string
+	PublicKey    string
+	Nonce        string
+	Timestamp    int64
+	HasTimestamp bool
+}
+
+func findPasswordEncryptions(value any, out map[string]*passwordEncryption, depth int) {
+	if depth > 100 {
+		return
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		if data := object(value["passwordEncryptionData"]); data != nil {
+			stateKey := object(object(object(value["valueStateKey"])["key"])["value"])
+			scheme, _ := data["encryptionScheme"].(string)
+			if id, _ := stateKey["id"].(string); stateKey["$case"] == "id" && id != "" && scheme != "" && out[id] == nil {
+				pubKey, _ := object(object(data["publicKey"])["expression"])["stringValue"].(string)
+				nonce, _ := object(object(data["nonce"])["expression"])["stringValue"].(string)
+				ts, hasTS := parseFlightInt64(object(object(data["nonceCreationTimestamp"])["expression"])["signedLongValue"])
+				out[id] = &passwordEncryption{
+					Scheme:       scheme,
+					PublicKey:    pubKey,
+					Nonce:        nonce,
+					Timestamp:    ts,
+					HasTimestamp: hasTS,
+				}
+			}
+		}
+		for _, child := range value {
+			findPasswordEncryptions(child, out, depth+1)
+		}
+	case []any:
+		for _, child := range value {
+			findPasswordEncryptions(child, out, depth+1)
+		}
+	}
+}
+
+func parseFlightInt64(value any) (int64, bool) {
+	switch v := value.(type) {
+	case string:
+		n, err := strconv.ParseInt(strings.TrimPrefix(v, "$n"), 10, 64)
+		return n, err == nil
+	case float64:
+		if v < math.MinInt64 || v >= math.Exp2(63) || math.Trunc(v) != v {
+			return 0, false
+		}
+		return int64(v), true
+	default:
+		return 0, false
+	}
+}
+
+func decodeEncryptionBase64(raw string, urlSafe bool) ([]byte, error) {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	if urlSafe {
+		cleaned = strings.NewReplacer("-", "+", "_", "/").Replace(cleaned)
+	}
+	return base64.RawStdEncoding.DecodeString(strings.TrimRight(cleaned, "="))
+}
+
+func parseRSA2048PublicKey(raw string) (*rsa.PublicKey, error) {
+	der, err := decodeEncryptionBase64(raw, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to decode base64: %w", errUnsupportedLoginEncryption, err)
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to parse pkix: %w", errUnsupportedLoginEncryption, err)
+	}
+	key, ok := parsed.(*rsa.PublicKey)
+	if !ok || key.N.BitLen() != 2048 {
+		return nil, fmt.Errorf("%w: unexpected bit length", errUnsupportedLoginEncryption)
+	}
+	return key, nil
+}
+
+func (e *passwordEncryption) encrypt(value string) (string, error) {
+	if e == nil {
+		return "", errUnsupportedLoginEncryption
+	}
+	var isV1, isV2 bool
+	switch {
+	case strings.EqualFold(e.Scheme, passwordEncryptionSchemeV1):
+		isV1 = true
+	case strings.EqualFold(e.Scheme, passwordEncryptionSchemeV2):
+		isV2 = true
+		if !e.HasTimestamp {
+			return "", fmt.Errorf("%w: missing nonce creation timestamp", errUnsupportedLoginEncryption)
+		}
+	default:
+		return "", errUnsupportedLoginEncryption
+	}
+	key, err := parseRSA2048PublicKey(e.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	nonce, err := decodeEncryptionBase64(e.Nonce, isV1)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to decode nonce: %w", errUnsupportedLoginEncryption, err)
+	} else if len(nonce) != 12 {
+		return "", fmt.Errorf("%w: unexpected nonce length %d", errUnsupportedLoginEncryption, len(nonce))
+	}
+	aesKey := make([]byte, 32)
+	defer clear(aesKey)
+	_, _ = rand.Read(aesKey)
+	block, err := aes.NewCipher(aesKey)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to create aes cipher: %w", errUnsupportedLoginEncryption, err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to create aes-gcm: %w", errUnsupportedLoginEncryption, err)
+	}
+	var plaintext []byte
+	if isV2 {
+		plaintext = make([]byte, 8+len(value))
+		binary.BigEndian.PutUint64(plaintext[:8], uint64(e.Timestamp))
+		copy(plaintext[8:], value)
+	} else {
+		plaintext = []byte(value)
+	}
+	defer clear(plaintext)
+	rsaCiphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, key, aesKey, nil)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to encrypt aes key: %w", errUnsupportedLoginEncryption, err)
+	}
+	combined := gcm.Seal(rsaCiphertext, nonce, plaintext, nil)
+	if isV1 {
+		return base64.RawURLEncoding.EncodeToString(combined), nil
+	}
+	return base64.StdEncoding.EncodeToString(combined), nil
+}
+
 func (e *loginEncryption) encrypt(value string) (string, error) {
 	if e == nil {
 		return "", errUnsupportedLoginEncryption
 	}
-	der, err := base64.StdEncoding.DecodeString(e.PublicKey)
+	key, err := parseRSA2048PublicKey(e.PublicKey)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to decode base64: %w", errUnsupportedLoginEncryption, err)
-	}
-	parsed, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return "", fmt.Errorf("%w: failed to parse pkix: %w", errUnsupportedLoginEncryption, err)
-	}
-	key, ok := parsed.(*rsa.PublicKey)
-	if !ok || key.N.BitLen() != 2048 {
-		return "", fmt.Errorf("%w: unexpected bit length", errUnsupportedLoginEncryption)
+		return "", err
 	}
 	salt, err := base64.StdEncoding.DecodeString(e.Salt)
 	if err != nil {
@@ -786,6 +979,7 @@ func (e *loginEncryption) encrypt(value string) (string, error) {
 		}
 	}
 	plaintext := make([]byte, 8+len(value))
+	defer clear(plaintext)
 	copy(plaintext, salt)
 	copy(plaintext[8:], value)
 	ciphertext, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, key, plaintext, nil)
@@ -796,6 +990,102 @@ func (e *loginEncryption) encrypt(value string) (string, error) {
 	}
 	token := append([]byte{1, 1}, ciphertext...)
 	return base64.RawURLEncoding.EncodeToString(token), nil
+}
+
+func parseJSStringArray(src string) ([]string, bool) {
+	src = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(src), ";"))
+	if len(src) < 2 || src[0] != '[' || src[len(src)-1] != ']' {
+		return nil, false
+	}
+	src = src[1 : len(src)-1]
+	var out []string
+	for i := 0; ; {
+		for i < len(src) && strings.IndexByte(" \t\r\n", src[i]) >= 0 {
+			i++
+		}
+		if i == len(src) {
+			return out, true
+		}
+		quote := src[i]
+		if quote != '\'' && quote != '"' {
+			return nil, false
+		}
+		i++
+		var sb strings.Builder
+		for {
+			if i >= len(src) {
+				return nil, false
+			}
+			ch := src[i]
+			i++
+			if ch == quote {
+				break
+			} else if ch != '\\' {
+				sb.WriteByte(ch)
+				continue
+			} else if i >= len(src) {
+				return nil, false
+			}
+			esc := src[i]
+			i++
+			switch esc {
+			case 'n':
+				sb.WriteByte('\n')
+			case 'r':
+				sb.WriteByte('\r')
+			case 't':
+				sb.WriteByte('\t')
+			case 'b':
+				sb.WriteByte('\b')
+			case 'f':
+				sb.WriteByte('\f')
+			case 'v':
+				sb.WriteByte('\v')
+			case '0':
+				sb.WriteByte(0)
+			case 'x', 'u':
+				digits := 2
+				if esc == 'u' {
+					digits = 4
+				}
+				if i+digits > len(src) {
+					return nil, false
+				}
+				code, err := strconv.ParseUint(src[i:i+digits], 16, 32)
+				if err != nil {
+					return nil, false
+				}
+				i += digits
+				r := rune(code)
+				if esc == 'u' && utf16.IsSurrogate(r) && i+6 <= len(src) && src[i] == '\\' && src[i+1] == 'u' {
+					if low, err := strconv.ParseUint(src[i+2:i+6], 16, 32); err == nil {
+						if pair := utf16.DecodeRune(r, rune(low)); pair != unicode.ReplacementChar {
+							r = pair
+							i += 6
+						}
+					}
+				}
+				sb.WriteRune(r)
+			case '\r':
+				if i < len(src) && src[i] == '\n' {
+					i++
+				}
+			case '\n':
+			default:
+				sb.WriteByte(esc)
+			}
+		}
+		out = append(out, sb.String())
+		for i < len(src) && strings.IndexByte(" \t\r\n", src[i]) >= 0 {
+			i++
+		}
+		if i == len(src) {
+			return out, true
+		} else if src[i] != ',' {
+			return nil, false
+		}
+		i++
+	}
 }
 
 // Report only a fixed screen family. A name alone cannot establish which

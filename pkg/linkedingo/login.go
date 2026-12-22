@@ -215,6 +215,11 @@ func (c *PasswordLoginClient) bootstrap(ctx context.Context) (*passwordLoginPage
 			return nil, nil, &PasswordLoginError{Kind: PasswordLoginBadResponse, Stage: "bootstrap", Status: resp.StatusCode}
 		}
 		page, err := parsePasswordLoginPage(data)
+		if errors.Is(err, errAmbiguousPasswordForm) {
+			return nil, nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "bootstrap", Status: resp.StatusCode, Diagnostic: &PasswordLoginDiagnostic{
+				PageKind: "ambiguous_password_form", HasHydration: true, HydrationParsed: true, RequestStage: "bootstrap",
+			}}
+		}
 		// The ordinary login page can arrive with just the login-token
 		// panel. Reinitialize only an incomplete anonymous page. Never
 		// restart an existing session, credential submission or challenge.
@@ -246,6 +251,15 @@ func (c *PasswordLoginClient) bootstrap(ctx context.Context) (*passwordLoginPage
 		if err != nil {
 			return nil, nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "bootstrap", Status: resp.StatusCode}
 		}
+		// Keep the actual same-origin login path after a redirect. Never
+		// forward query parameters or fragments from the bootstrap URL.
+		loginPath, _, _ := strings.Cut(path, "?")
+		switch loginPath {
+		case "/login", "/login/", "/flagship-web/login", "/flagship-web/login/":
+			page.RefererPath = loginPath
+		default:
+			page.RefererPath = "/login"
+		}
 		return page, resp.Header, nil
 	}
 	return nil, nil, &PasswordLoginError{Kind: PasswordLoginBlocked, Stage: "bootstrap"}
@@ -276,7 +290,7 @@ func (c *PasswordLoginClient) Login(ctx context.Context, identifier, password st
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to prepare password submit request")
 		return nil, &PasswordLoginError{Kind: PasswordLoginUnsupported, Stage: "request"}
 	}
-	return c.postAuthentication(ctx, passwordAuthenticationRequest, body, bootstrapHeaders, "authenticate", "/login")
+	return c.postAuthentication(ctx, passwordAuthenticationRequest, body, bootstrapHeaders, "authenticate", page.RefererPath)
 }
 
 func (c *PasswordLoginClient) rscHeaders(bootstrapHeaders http.Header, refererPath, pageKey string) http.Header {
@@ -344,8 +358,16 @@ func (c *PasswordLoginClient) postAuthentication(ctx context.Context, requestID 
 		if stage == "authenticate" {
 			failure.Diagnostic = &PasswordLoginDiagnostic{
 				PageKind: result.RejectionPage, RequestStage: stage,
-				HasSessionCookie: c.jar.GetCookie("li_at") != "",
-				HasCSRFCookie:    c.jar.GetCookie(LinkedInCookieJSESSIONID) != "",
+				HasSessionCookie:  c.jar.GetCookie("li_at") != "",
+				HasCSRFCookie:     c.jar.GetCookie(LinkedInCookieJSESSIONID) != "",
+				HasChallengeRoute: result.ChallengeRoute != nil,
+				HasCompletion:     result.ChallengeCompletion != nil,
+				ChallengeScreen:   hasChallengeScreen(data),
+			}
+			// Conflicting actions cannot establish either a bad password or
+			// a usable checkpoint. Stop without resubmitting credentials.
+			if result.ChallengeRoute != nil || result.AppChallenge != nil || failure.Diagnostic.ChallengeScreen || c.challengeNavigation(data) != nil {
+				failure.Diagnostic.PageKind = "authentication_conflict"
 			}
 		}
 		return nil, failure

@@ -40,6 +40,7 @@ func makeLoginRedactPolicy() redact.Policy {
 	p.KeepPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`^(?:proto\.sdui|com\.linkedin\.sdui)\.[A-Za-z0-9_.]+$`),
 		regexp.MustCompile(`^AuthenticationType_[A-Z_]+$`),
+		regexp.MustCompile(`^EncryptionScheme_AES_GCM_RSA_2048_OAEP_SHA256_[Vv][12]$`),
 		regexp.MustCompile(`^/(?:login|flagship-web/login|authwall|feed/?|checkpoint/challenge(?:/(?:verify|verifyV2|resend))?)$`),
 		regexp.MustCompile(`^(?:CREATED|SHOWN|SOLVED|LINKEDIN_APP_CHALLENGE)$`),
 		regexp.MustCompile(`^\$(?:[0-9a-f]+|L[0-9a-f]+|undefined)?$`),
@@ -48,7 +49,7 @@ func makeLoginRedactPolicy() redact.Policy {
 	for _, key := range []string{
 		"identifier", "bcookie", "bscookie", "li_at", "jsessionid", "csrftoken",
 		"chptoken", "vcd", "challengeid", "challengedata", "challengedetails",
-		"requestsubmissionid", "flowtreeid", "pageinstance", "encryptionsalt", "apfc", "_s",
+		"requestsubmissionid", "flowtreeid", "pageinstance", "encryptionsalt", "passwordencryptionnonce", "passwordencryptiondata", "apfc", "_s",
 		"encryptedchallengeviewdata", "encryptedrecognizeddeviceflag",
 	} {
 		p.SensitiveKeys[key] = true
@@ -115,7 +116,7 @@ func loginResponseRoute(rawURL string) string {
 		return "other"
 	}
 	switch parsed.Path {
-	case "/login", "/flagship-web/login", "/uas/login", "/checkpoint/lg/login-submit":
+	case "/login", "/login/", "/flagship-web/login", "/flagship-web/login/", "/uas/login", "/checkpoint/lg/login-submit":
 		return "login"
 	case "/authwall":
 		return "authwall"
