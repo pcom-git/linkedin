@@ -168,7 +168,7 @@ func (c *Client) getFileInfoFromHeadRequest(ctx context.Context, url string) (in
 	info.MimeType = headResp.Header.Get("Content-Type")
 	info.Size = int(headResp.ContentLength)
 	_, params, _ := mime.ParseMediaType(headResp.Header.Get("Content-Disposition"))
-	filename = params["filename"]
+	filename = strings.ToValidUTF8(params["filename"], "\uFFFD")
 	return
 }
 

@@ -53,8 +53,18 @@ type UserLoginMetadata struct {
 	PartialSyncOldest jsontime.UnixMilli `json:"partial_sync_oldest,omitempty"`
 }
 
+func (m *UserLoginMetadata) CopyFrom(other any) {
+	updated := other.(*UserLoginMetadata)
+	m.Cookies = updated.Cookies
+	m.XLITrack = updated.XLITrack
+	m.XLIPageInstance = updated.XLIPageInstance
+	m.BrowserHeaders = updated.BrowserHeaders
+}
+
 type PortalMetadata struct {
 	DisabledFeatures []linkedingo.ConversationFeature `json:"disabled_features,omitempty"`
+	Pending          bool                             `json:"pending,omitzero"`
+	SentMessage      bool                             `json:"sent_message,omitzero"`
 }
 
 type MessageMetadata struct {

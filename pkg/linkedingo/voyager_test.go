@@ -358,3 +358,14 @@ func TestLogoutClearedCookieOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestFailureRedactsCSRF(t *testing.T) {
+	client := postTestClient(func(r *http.Request) (*http.Response, error) {
+		return nil, io.ErrUnexpectedEOF
+	})
+	_, err := client.newAuthedRequest(http.MethodPost, "https://www.linkedin.com/uas/logout").
+		WithQueryParam("csrfToken", "private-token").DoRaw(t.Context())
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "private-token") {
+		t.Fatal("transport failure lost its cause or exposed a token")
+	}
+}

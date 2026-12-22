@@ -260,7 +260,7 @@ func (c *Client) NewChat(ctx context.Context, title string, participants []URN) 
 
 // NewChatWithMessage creates a thread with the intended first message in one operation.
 func (c *Client) NewChatWithMessage(ctx context.Context, title string, participants []URN, body SendMessageBody) (*MessageSentResponse, error) {
-	return c.newChat(ctx, title, participants, body, nil)
+	return c.NewChatWithTransaction(ctx, title, participants, body, nil, uuid.NewString())
 }
 
 // NewChatWithImage creates a one-to-one thread with an uploaded image as
@@ -269,10 +269,11 @@ func (c *Client) NewChatWithImage(ctx context.Context, recipient URN, body SendM
 	if recipient.IsEmpty() || image.AssetURN.IsEmpty() {
 		return nil, errors.New("recipient and image asset are required")
 	}
-	return c.newChat(ctx, "", []URN{recipient}, body, []SendRenderContent{{File: &image}})
+	return c.NewChatWithTransaction(ctx, "", []URN{recipient}, body, []SendRenderContent{{File: &image}}, uuid.NewString())
 }
 
-func (c *Client) newChat(ctx context.Context, title string, participants []URN, body SendMessageBody, render []SendRenderContent) (*MessageSentResponse, error) {
+// NewChatWithTransaction creates the thread and first message with the caller's origin token.
+func (c *Client) NewChatWithTransaction(ctx context.Context, title string, participants []URN, body SendMessageBody, render []SendRenderContent, transactionID string) (*MessageSentResponse, error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
@@ -280,7 +281,7 @@ func (c *Client) newChat(ctx context.Context, title string, participants []URN, 
 		Message: SendMessage{
 			RenderContentUnions: render,
 			Body:                body,
-			OriginToken:         uuid.NewString(),
+			OriginToken:         transactionID,
 		},
 		MailboxURN:        c.userEntityURN.AsFsdProfile(),
 		TrackingID:        random.String(16),

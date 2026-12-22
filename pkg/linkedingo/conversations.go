@@ -153,6 +153,7 @@ type DisabledFeature struct {
 type ConversationFeature string
 
 const (
+	ConversationFeatureReply             ConversationFeature = "REPLY"
 	ConversationFeatureReactions         ConversationFeature = "REACTIONS"
 	ConversationFeatureEditMessage       ConversationFeature = "EDIT_MESSAGE"
 	ConversationFeatureDeleteMessage     ConversationFeature = "DELETE_MESSAGE"
@@ -186,7 +187,12 @@ type MemberParticipantInfo struct {
 	ProfilePicture *VectorImage   `json:"profilePicture,omitempty"`
 	Pronoun        any            `json:"pronoun,omitempty"`
 	Headline       AttributedText `json:"headline,omitempty"`
+	Distance       MemberDistance `json:"distance,omitempty"`
 }
+
+type MemberDistance string
+
+const MemberDistanceFirst MemberDistance = "DISTANCE_1"
 
 // OrganizationParticipantInfo represents a
 // com.linkedin.messenger.OrganizationParticipantInfo object.
@@ -296,11 +302,26 @@ func (c *Client) GetConversationsByRecipient(ctx context.Context, recipient URN)
 }
 
 func (c *Client) DeleteConversation(ctx context.Context, conversationURN URN) error {
+	return c.deleteConversation(ctx, conversationURN, false)
+}
+
+// DeleteConversationWithThrottleRetry serializes bulk deletes and retries transient HTTP responses.
+// Regular provider deletes remain single-attempt even on an ambiguous server error.
+func (c *Client) DeleteConversationWithThrottleRetry(ctx context.Context, conversationURN URN) error {
+	c.deleteConversationLock.Lock()
+	defer c.deleteConversationLock.Unlock()
+	return c.deleteConversation(ctx, conversationURN, true)
+}
+
+func (c *Client) deleteConversation(ctx context.Context, conversationURN URN, retryThrottled bool) error {
 	url := fmt.Sprintf("%s/%s", linkedInMessagingDashMessengerConversationsURL, url.QueryEscape(conversationURN.String()))
 	req := c.newAuthedRequest(http.MethodDelete, url).
 		WithCSRF().
 		WithWebpageHeaders().
 		WithXLIHeaders()
+	if retryThrottled {
+		req = req.WithThrottleRetry()
+	}
 	_, err := req.Do(ctx, nil)
 	return err
 }

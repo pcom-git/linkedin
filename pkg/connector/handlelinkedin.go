@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -64,15 +63,35 @@ func (l *LinkedInClient) onDecoratedEvent(ctx context.Context, decoratedEvent *l
 		}
 		l.onRealtimeConversations(ctx, conv)
 	case linkedingo.RealtimeEventTopicConversationDelete:
-		l.onRealtimeConversationDelete(ctx, decoratedEvent.Payload.Data.DecoratedConversationDelete.Result)
+		if data.DecoratedConversationDelete == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeConversationDelete(ctx, data.DecoratedConversationDelete.Result)
 	case linkedingo.RealtimeEventTopicMessages:
-		l.onRealtimeMessage(ctx, decoratedEvent.Payload.Data.DecoratedMessage.Result)
+		if data.DecoratedMessage == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeMessage(ctx, data.DecoratedMessage.Result)
 	case linkedingo.RealtimeEventTopicTypingIndicators:
+		if data.DecoratedTypingIndicator == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
 		l.onRealtimeTypingIndicator(decoratedEvent)
 	case linkedingo.RealtimeEventTopicMessageSeenReceipts:
-		l.onRealtimeMessageSeenReceipts(ctx, decoratedEvent.Payload.Data.DecoratedSeenReceipt.Result)
+		if data.DecoratedSeenReceipt == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeMessageSeenReceipts(ctx, data.DecoratedSeenReceipt.Result)
 	case linkedingo.RealtimeEventTopicMessageReactionSummaries:
-		l.onRealtimeReactionSummaries(ctx, decoratedEvent.Payload.Data.DecoratedReactionSummary.Result)
+		if data.DecoratedReactionSummary == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeReactionSummaries(ctx, data.DecoratedReactionSummary.Result)
 	case linkedingo.RealtimeEventTopicReplySuggestionV2, linkedingo.RealtimeEventTopicSecondaryPreviewBanner, linkedingo.RealtimeEventTopicMemberVerification:
 		log.Debug().Msg("Ignoring event topic")
 	default:
@@ -145,7 +164,7 @@ func (l *LinkedInClient) onRealtimeMessage(ctx context.Context, msg linkedingo.M
 
 	chatInfo, _ := l.conversationToChatInfo(msg.Conversation)
 	if l.isOwnMessage(msg) {
-		chatInfo.MessageRequest = ptr.Ptr(false)
+		chatInfo.ExtraUpdates = bridgev2.MergeExtraUpdaters(chatInfo.ExtraUpdates, markSentMessage)
 	}
 	l.main.Bridge.QueueRemoteEvent(l.userLogin, &simplevent.ChatResync{
 		EventMeta: meta.WithType(bridgev2.RemoteEventChatResync),

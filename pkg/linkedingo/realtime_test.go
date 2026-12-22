@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 )
@@ -318,4 +319,18 @@ func TestRealtimeBackoffSurvivesUnhealthyStreams(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRealtimeReadErrorPreservesCause(t *testing.T) {
+	client := postTestClient(func(r *http.Request) (*http.Response, error) {
+		resp := voyagerReply("")
+		if r.URL.Query().Get("action") != "sendHeartbeat" {
+			resp.Body = io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+		}
+		return resp, nil
+	})
+	_, err := client.readRealtimeStream(t.Context(), true)
+	if !errors.Is(err, errRealtimeStreamRead) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("missing stream error or cause: %v", err)
+	}
 }
