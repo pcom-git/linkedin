@@ -11,7 +11,10 @@ import (
 	"github.com/rs/zerolog"
 )
 
-const searchProfileType = "com.linkedin.voyager.dash.identity.profile.Profile"
+const (
+	searchProfileType = "com.linkedin.voyager.dash.identity.profile.Profile"
+	searchCollection  = "messagingDashMessagingTypeaheadByTypeaheadKeyword"
+)
 
 type SearchResult struct {
 	ProfileURN       URN
@@ -22,8 +25,13 @@ type SearchResult struct {
 	PublicIdentifier string
 }
 
-type searchResponse struct {
-	Included []searchProfile `json:"included,omitempty"`
+type searchHit struct {
+	Profile URN `json:"*profile"`
+	Target  struct {
+		Entity struct {
+			Profile URN `json:"*profile"`
+		} `json:"entity"`
+	} `json:"targetEntityViewModel"`
 }
 
 type searchProfile struct {
@@ -49,6 +57,82 @@ func (p *searchProfilePicture) vectorImage() *VectorImage {
 	return p.DisplayImageReferenceResolutionResult.VectorImage
 }
 
+// The result list is ranked. The included pool is unordered and can contain
+// profiles referenced only by a group or by other decoration data.
+func searchProfiles(raw json.RawMessage) ([]searchProfile, error) {
+	fields, err := unwrapVoyager(raw)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Included []searchProfile `json:"included"`
+	}
+	if err = json.Unmarshal(raw, &response); err != nil {
+		return nil, fmt.Errorf("failed to parse search response: %w", err)
+	}
+	if response.Included == nil {
+		return nil, ErrMissingGraphQLData
+	}
+	byID := make(map[URN]searchProfile, len(response.Included))
+	var order []URN
+	for _, p := range response.Included {
+		if p.Type != searchProfileType || p.EntityURN.prefix != "urn:li:fsd_profile" || !blockedMemberIdentifierPattern.MatchString(p.EntityURN.ID()) {
+			continue
+		}
+		if _, exists := byID[p.EntityURN]; !exists {
+			byID[p.EntityURN] = p
+			order = append(order, p.EntityURN)
+		}
+	}
+
+	// Only a legacy included-only response uses pool order. A present but
+	// empty, invalid or rejected result page must never expose extra profiles.
+	if collection, ok := fields[searchCollection]; ok {
+		fields, err = unwrapVoyager(collection)
+		if err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case fields["*elements"] != nil:
+		if json.Unmarshal(fields["*elements"], &order) != nil || order == nil {
+			return nil, ErrMissingGraphQLData
+		}
+	case fields["elements"] != nil:
+		var hits []searchHit
+		if json.Unmarshal(fields["elements"], &hits) != nil || hits == nil {
+			return nil, ErrMissingGraphQLData
+		}
+		order = order[:0]
+		for _, hit := range hits {
+			id := hit.Target.Entity.Profile
+			if id.IsEmpty() {
+				id = hit.Profile
+			}
+			if !id.IsEmpty() {
+				order = append(order, id)
+			}
+		}
+	case fields["included"] == nil:
+		return nil, ErrMissingGraphQLData
+	}
+
+	results := make([]searchProfile, 0, len(order))
+	seen := make(map[URN]bool, len(order))
+	for _, id := range order {
+		if seen[id] {
+			continue
+		}
+		p, ok := byID[id]
+		if !ok {
+			return nil, ErrMissingGraphQLData
+		}
+		results = append(results, p)
+		seen[id] = true
+	}
+	return results, nil
+}
+
 func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, error) {
 	log := zerolog.Ctx(ctx).With().Str("action", "linkedin_search").Logger()
 
@@ -66,22 +150,12 @@ func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, e
 		return nil, err
 	}
 
-	if _, err := unwrapVoyager(raw); err != nil {
+	profiles, err := searchProfiles(raw)
+	if err != nil {
 		return nil, err
 	}
-	var response searchResponse
-	if err := json.Unmarshal(raw, &response); err != nil {
-		return nil, fmt.Errorf("failed to parse search response: %w", err)
-	}
-
-	if response.Included == nil {
-		return nil, ErrMissingGraphQLData
-	}
-	results := []SearchResult{}
-	for _, inc := range response.Included {
-		if inc.Type != searchProfileType {
-			continue
-		}
+	results := make([]SearchResult, 0, len(profiles))
+	for _, inc := range profiles {
 		results = append(results, SearchResult{
 			ProfileURN:       inc.EntityURN,
 			FirstName:        inc.FirstName,
@@ -92,11 +166,7 @@ func (c *Client) Search(ctx context.Context, keywords string) ([]SearchResult, e
 		})
 	}
 
-	log.Debug().
-		Int("included_count", len(response.Included)).
-		Int("result_count", len(results)).
-		Int("skipped_count", len(response.Included)-len(results)).
-		Msg("Parsed LinkedIn search results")
+	log.Debug().Int("result_count", len(results)).Msg("Parsed LinkedIn search results")
 
 	return results, nil
 }
