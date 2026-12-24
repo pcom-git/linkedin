@@ -25,9 +25,13 @@ type voyagerObject map[string]json.RawMessage
 
 var errVoyagerRejected = errors.New("LinkedIn returned application errors")
 
+func unwrapVoyager(raw json.RawMessage) (voyagerObject, error) {
+	return unwrapVoyagerWithErrors(raw, func([]json.RawMessage) error { return errVoyagerRejected })
+}
+
 // Only unwrap the response envelopes. Objects in included may have unrelated
 // errors, URNs and collections of their own.
-func unwrapVoyager(raw json.RawMessage) (voyagerObject, error) {
+func unwrapVoyagerWithErrors(raw json.RawMessage, reject func([]json.RawMessage) error) (voyagerObject, error) {
 	for range 3 {
 		var fields voyagerObject
 		if json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -35,8 +39,11 @@ func unwrapVoyager(raw json.RawMessage) (voyagerObject, error) {
 		}
 		if e := fields["errors"]; len(e) != 0 && string(e) != "null" {
 			var list []json.RawMessage
-			if json.Unmarshal(e, &list) != nil || len(list) != 0 {
+			if json.Unmarshal(e, &list) != nil {
 				return nil, errVoyagerRejected
+			}
+			if len(list) != 0 {
+				return nil, reject(list)
 			}
 		}
 		if fields["data"] == nil || fields["elements"] != nil || fields["*elements"] != nil {

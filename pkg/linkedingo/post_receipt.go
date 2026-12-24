@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -34,6 +36,33 @@ func receiptString(raw json.RawMessage) string {
 	return value
 }
 
+// GraphQL may reject publication inside HTTP 200. Only expose an unambiguous
+// error status, never the upstream message or arbitrary extension fields.
+func postRejection(list []json.RawMessage) error {
+	var status int
+	for _, raw := range list {
+		var item struct {
+			Extensions struct {
+				Status int `json:"status"`
+			} `json:"extensions"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return errVoyagerRejected
+		}
+		code := item.Extensions.Status
+		if code < http.StatusBadRequest || code > 599 || (status != 0 && status != code) {
+			return errVoyagerRejected
+		}
+		status = code
+	}
+	err := fmt.Errorf("%w: %w", errVoyagerRejected, &ResponseError{StatusCode: status})
+	if status >= http.StatusInternalServerError {
+		// As with a direct 5xx, the write may have taken effect.
+		return fmt.Errorf("%w: %w", ErrPostOutcomeUnknown, err)
+	}
+	return err
+}
+
 func parsePostReceipt(body []byte, header string) (*CreatePostResult, error) {
 	result := &CreatePostResult{}
 	add := func(value string) {
@@ -52,17 +81,17 @@ func parsePostReceipt(body []byte, header string) (*CreatePostResult, error) {
 		}
 	}
 	if len(bytes.TrimSpace(body)) > 0 {
-		fields, err := unwrapVoyager(body)
+		fields, err := unwrapVoyagerWithErrors(body, postRejection)
 		// GraphQL actions can put the operation under value.data. Only
 		// accept a receipt from this action, never an unrelated value.
 		if value := fields["value"]; err == nil && value != nil {
-			fields, err = unwrapVoyager(value)
+			fields, err = unwrapVoyagerWithErrors(value, postRejection)
 			if err == nil && fields["createContentcreationDashShares"] == nil {
 				return nil, ErrPostOutcomeUnknown
 			}
 		}
 		if create := fields["createContentcreationDashShares"]; err == nil && create != nil {
-			fields, err = unwrapVoyager(create)
+			fields, err = unwrapVoyagerWithErrors(create, postRejection)
 		}
 		if errors.Is(err, errVoyagerRejected) {
 			return nil, err
