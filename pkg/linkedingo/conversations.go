@@ -18,6 +18,7 @@ package linkedingo
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -130,6 +131,43 @@ type Conversation struct {
 	Categories               []string                         `json:"categories,omitempty"`
 	State                    ConversationState                `json:"state,omitempty"`
 	DisabledFeatures         []DisabledFeature                `json:"disabledFeatures,omitempty"`
+	readPresent              bool
+}
+
+// Keep Read source-compatible with existing callers. Only the wire format
+// needs a pointer to distinguish an explicit false from an absent/null field.
+type conversationFields Conversation
+
+type conversationJSON struct {
+	conversationFields
+	Read *bool `json:"read,omitempty"`
+}
+
+// HasReadState reports whether Read is known. A manually constructed
+// Conversation{Read: true} retains its original meaning.
+func (c *Conversation) HasReadState() bool {
+	return c.readPresent || c.Read
+}
+
+func (c *Conversation) UnmarshalJSON(data []byte) error {
+	var wire conversationJSON
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*c = Conversation(wire.conversationFields)
+	if wire.Read != nil {
+		c.Read = *wire.Read
+		c.readPresent = true
+	}
+	return nil
+}
+
+func (c Conversation) MarshalJSON() ([]byte, error) {
+	wire := conversationJSON{conversationFields: conversationFields(c)}
+	if c.HasReadState() {
+		wire.Read = &c.Read
+	}
+	return json.Marshal(wire)
 }
 
 type NotificationStatus string

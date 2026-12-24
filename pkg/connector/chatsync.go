@@ -59,6 +59,21 @@ func (l *LinkedInClient) deleteURN(ctx context.Context, urn linkedingo.URN) {
 	}
 }
 
+func (l *LinkedInClient) updateConversationReadState(conv *linkedingo.Conversation) bool {
+	l.conversationStateLock.Lock()
+	defer l.conversationStateLock.Unlock()
+	l.conversationLastRead[conv.EntityURN] = conv.LastReadAt
+	if !conv.HasReadState() {
+		return false
+	}
+	previous, ok := l.conversationReadState[conv.EntityURN]
+	l.conversationReadState[conv.EntityURN] = ConversationReadState{
+		LastReadAt: conv.LastReadAt,
+		Read:       conv.Read,
+	}
+	return ok && previous.Read != conv.Read
+}
+
 func (l *LinkedInClient) handleConversations(ctx context.Context, convs []linkedingo.Conversation, synced *int, handled *[]<-chan struct{}) (limitReached bool) {
 	log := zerolog.Ctx(ctx)
 
@@ -89,15 +104,7 @@ func (l *LinkedInClient) handleConversations(ctx context.Context, convs []linked
 			Time("last_activity_at", conv.LastActivityAt.Time).
 			Logger()
 
-		l.conversationStateLock.Lock()
-		l.conversationLastRead[conv.EntityURN] = conv.LastReadAt
-		lastReadState, ok := l.conversationReadState[conv.EntityURN]
-		readStatusChanged := ok && lastReadState.Read != conv.Read
-		l.conversationReadState[conv.EntityURN] = ConversationReadState{
-			LastReadAt: conv.LastReadAt,
-			Read:       conv.Read,
-		}
-		l.conversationStateLock.Unlock()
+		readStatusChanged := l.updateConversationReadState(&conv)
 
 		portalKey := l.makePortalKey(conv)
 		meta := simplevent.EventMeta{
